@@ -162,6 +162,10 @@ const getLocalISODate = (date = new Date()): string => {
   return `${y}-${m}-${d}`;
 };
 
+// علامة التعديل: أي طلب اتعدّل بيتسجل في ملاحظات الإدارة بنص يبدأ بالبادئة دي
+const EDIT_NOTE_PREFIX = "تعديل بواسطة";
+const isEditedRequest = (r: any) => String(r?.admin_notes || "").startsWith(EDIT_NOTE_PREFIX);
+
 // توحيد أي صيغة تاريخ إلى YYYY-MM-DD حتى تعمل فلاتر input[type=date] بثبات.
 const normalizeDateKey = (value: any): string => {
   if (!value) return "";
@@ -2938,17 +2942,98 @@ const VacationManagementSystem = () => {
     await deleteVacationRequestsBatch(requestIds, true);
   };
 
+  // ===== تعديل طلب إجازة (تاريخ/أيام/نوع) مع مزامنة كل الأماكن المرتبطة =====
+  // بيحدّث: الطلب (start_date + effective_start_date + days + علامة التعديل) وبيانات الموظف (تاريخ العودة/الحالة)
+  // والرصيد (لو الطلب مقبول)، عشان الإجازات الفعلية والسجلات ويبقوا متطابقين ومفيش أخطاء حساب.
+  const applyRequestEdit = async (
+    req: any,
+    changes: { start_date: string; days: number; vacation_type_id?: any; notes?: any; reason?: string }
+  ): Promise<boolean> => {
+    const emp = employees.find(e => String(e.id) === String(req.employee_id));
+    const isApproved = req.status === "approved";
+    const oldShownStart = normalizeDateKey(req.start_date);
+    const oldEffective = normalizeDateKey(req.effective_start_date || req.start_date);
+    const oldDays = Number(req.days || 0);
+    const newStart = normalizeDateKey(changes.start_date);
+    const newDays = Number(changes.days);
+    const newTypeId = changes.vacation_type_id !== undefined ? changes.vacation_type_id : req.vacation_type_id;
+    const oldType = vacationTypes.find(vt => String(vt.id) === String(req.vacation_type_id));
+    const newType = vacationTypes.find(vt => String(vt.id) === String(newTypeId));
+
+    const startChanged = newStart !== oldShownStart || newStart !== oldEffective;
+    const daysChanged = newDays !== oldDays;
+    const typeChanged = String(newTypeId || "") !== String(req.vacation_type_id || "");
+
+    // الرصيد: «مأمورية» لا تخصم، وغيرها (حتى الراحة) تخصم عدد أيامها
+    const oldDeduct = isMissionVacationType(oldType) ? 0 : oldDays;
+    const newDeduct = isMissionVacationType(newType) ? 0 : newDays;
+    const balanceDiff = newDeduct - oldDeduct;
+    if (isApproved && emp && balanceDiff > 0 && Number(emp.balance) < balanceDiff) {
+      alert("رصيد الموظف غير كاف لزيادة الأيام (المتاح " + emp.balance + " يوم، المطلوب زيادة " + balanceDiff + " يوم)");
+      return false;
+    }
+
+    // بيانات الموظف: تتحدّث فقط لو ده طلب الإجازة المفتوحة الحالية للموظف (مش إجازة قديمة)
+    const oldBack = getCalculatedDates(oldEffective, oldDays).back;
+    const newBack = getCalculatedDates(newStart, newDays).back;
+    const isPlain = !isRestVacationType(newType) && !isMissionVacationType(newType);
+    const empIsOnThisVacation = !!emp && (
+      normalizeDateKey(emp.leave_start_date) === oldEffective || normalizeDateKey(emp.return_date) === oldBack
+    );
+    const empPayload: any = {};
+    if (isApproved && emp && balanceDiff !== 0) empPayload.balance = Number(emp.balance) - balanceDiff;
+    if (isApproved && !req.actual_return_date && isPlain && empIsOnThisVacation && newBack) {
+      empPayload.leave_start_date = newStart;
+      empPayload.return_date = newBack;
+      const todayStr = getLocalISODate();
+      if (todayStr >= newStart) empPayload.status = "إجازة";
+      else if (emp?.status === "إجازة") empPayload.status = "عمل";
+    }
+    if (emp && Object.keys(empPayload).length > 0) {
+      const { error: empErr } = await supabase.from("employees").update(empPayload).eq("id", emp.id);
+      if (empErr) { alert("تعذر تحديث بيانات الموظف: " + empErr.message); return false; }
+    }
+
+    // علامة التعديل (بتظهر في السجلات والإجازات الفعلية)
+    const parts: string[] = [];
+    if (daysChanged) parts.push("من " + oldDays + " إلى " + newDays + " يوم");
+    if (startChanged) parts.push("تاريخ البداية من " + oldShownStart + " إلى " + newStart);
+    if (typeChanged) parts.push("تغيير نوع الإجازة");
+    const previousNote = String(req.admin_notes || "").trim();
+    const keepOldNote = previousNote && !previousNote.startsWith(EDIT_NOTE_PREFIX) ? " | ملاحظة الإدارة السابقة: " + previousNote : "";
+    const editNote = parts.length
+      ? EDIT_NOTE_PREFIX + " " + (currentUser?.name || "الإدارة") + ": " + parts.join("، ") + (changes.reason ? " - السبب: " + changes.reason : "") + keepOldNote
+      : null;
+
+    const reqPayload: any = { start_date: newStart, days: newDays, vacation_type_id: newTypeId || null };
+    if (isApproved || req.effective_start_date) reqPayload.effective_start_date = newStart;
+    if (changes.notes !== undefined) reqPayload.notes = changes.notes;
+    if (editNote) reqPayload.admin_notes = editNote;
+    const { error: reqErr } = await supabase.from("vacation_requests").update(reqPayload).eq("id", req.id);
+    if (reqErr) {
+      // رجوع بيانات الموظف زي ما كانت لو تعديل الطلب فشل
+      if (emp && Object.keys(empPayload).length > 0) {
+        await supabase.from("employees").update({ balance: emp.balance, status: emp.status, leave_start_date: emp.leave_start_date || null, return_date: emp.return_date || null }).eq("id", emp.id);
+      }
+      alert("❌ حصل خطأ في التحديث: " + reqErr.message);
+      return false;
+    }
+    return true;
+  };
+
   const handleUpdateVacation = async () => {
     if (!requirePermission("requests", "can_edit")) return;
+    if (!editingVac.start_date) return alert("حدد تاريخ البداية");
+    if (!Number(editingVac.days) || Number(editingVac.days) < 0.5) return alert("عدد الأيام يجب أن يكون 0.5 على الأقل");
     const oldData = requests.find(r => r.id === editingVac.id);
-    const { error } = await supabase.from("vacation_requests").update({
-      start_date: editingVac.start_date, days: editingVac.days,
-      notes: editingVac.notes, vacation_type_id: editingVac.vacation_type_id,
-    }).eq("id", editingVac.id);
-    if (error) {
-      alert("❌ حصل خطأ في التحديث: " + error.message);
-      return;
-    }
+    if (!oldData) return;
+    const ok = await applyRequestEdit(oldData, {
+      start_date: editingVac.start_date,
+      days: Number(editingVac.days),
+      vacation_type_id: editingVac.vacation_type_id || null,
+      notes: editingVac.notes,
+    });
+    if (!ok) return;
     setEditingVac(null);
     fetchData();
     showSuccess("تم التحديث ✅");
@@ -3318,21 +3403,16 @@ const VacationManagementSystem = () => {
   const handleManagerEditRequest = async () => {
     if (!mgrEditForm.reason.trim()) return alert("يرجى كتابة سبب التعديل");
     if (Number(mgrEditForm.days) < 0.5) return alert("عدد الأيام يجب أن يكون 0.5 على الأقل");
+    if (!mgrEditForm.start_date) return alert("حدد تاريخ البداية");
     const req = requests.find(r => r.id === mgrEditForm.id);
     if (!req) return;
-    const emp = employees.find(e => e.id === req.employee_id);
-    if (!emp) return;
-    const daysDiff = Number(mgrEditForm.days) - Number(mgrEditForm.oldDays);
-    const { error } = await supabase.from("vacation_requests").update({
-      days: mgrEditForm.days,
+    const ok = await applyRequestEdit(req, {
       start_date: mgrEditForm.start_date,
-      admin_notes: "تعديل بواسطة " + currentUser?.name + ": من " + mgrEditForm.oldDays + " إلى " + mgrEditForm.days + " يوم" + (mgrEditForm.reason ? " - السبب: " + mgrEditForm.reason : ""),
-    }).eq("id", mgrEditForm.id);
-    if (error) return alert(error.message);
-    if (req.status === "approved" && daysDiff !== 0) {
-      await supabase.from("employees").update({ balance: Math.max(0, Number(emp.balance) - daysDiff) }).eq("id", emp.id);
-    }
-    await logAction("manager_edit", "vacation_requests", mgrEditForm.id, req, { newDays: mgrEditForm.days, reason: mgrEditForm.reason });
+      days: Number(mgrEditForm.days),
+      reason: mgrEditForm.reason,
+    });
+    if (!ok) return;
+    await logAction("manager_edit", "vacation_requests", mgrEditForm.id, req, { newDays: mgrEditForm.days, newStart: mgrEditForm.start_date, reason: mgrEditForm.reason });
     setShowManagerEditModal(false);
     setMgrEditForm({ id:"", empName:"", days:1, start_date:"", reason:"", oldDays:1 });
     await fetchData();
@@ -6541,6 +6621,12 @@ const VacationManagementSystem = () => {
                                     </td>
                                     <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                       {lastReq ? `${lastReq.days} يوم` : "-"}
+                                      {lastReq && isEditedRequest(lastReq) && (
+                                        <div role="button" title={lastReq.admin_notes} onClick={() => alert(lastReq.admin_notes)}
+                                          style={{ marginTop:"4px", display:"inline-flex", alignItems:"center", gap:"4px", background:"#eff6ff", color:"#2563eb", border:"1px solid #bfdbfe", borderRadius:"999px", padding:"1px 8px", fontSize:"10px", fontWeight:"800", cursor:"pointer" }}>
+                                          <MessageSquare size={11} /> معدّلة
+                                        </div>
+                                      )}
                                     </td>
                                     <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                       <span style={{ fontWeight:"900", color:"#d97706" }}>{daysElapsed || "-"}</span>
