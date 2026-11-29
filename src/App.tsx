@@ -12,7 +12,7 @@ import {
   FileDown, BarChart3, Building2, TrendingUp,
   AlertCircle, RefreshCw, PieChart, BarChart2,
   History, Mail, Briefcase, Smartphone, Wifi, WifiOff,
-  Award, Target, Flame, Eye, KeyRound, Printer, Share2, Sparkles,
+  Award, Target, Flame, Eye, KeyRound, Printer, Share2, Sparkles, Moon, Sun,
 } from "lucide-react";
 
 // ==================== SUPABASE CONFIG ====================
@@ -82,10 +82,6 @@ const supabase: any = {
   from: (table: string) => new SecureQuery(table),
   rpc: (name: string, args?: any) => rawSupabase.rpc(name, args),
   storage: rawSupabase.storage,
-  functions: {
-    invoke: (name: string, opts: any = {}) =>
-      rawSupabase.functions.invoke(name, { ...opts, body: { ...(opts.body || {}), session_token: getToken() } }),
-  },
 };
 
 // منع حقن HTML في التقارير والطباعة
@@ -152,6 +148,24 @@ const formatDateTime = (dateStr: string) => {
 // للمتصفح. التاريخ هنا "تاريخ تقويمي" (مفيهوش وقت يوم محدد) ولازم يُحسب بنفس الطريقة بغض النظر عن
 // المنطقة الزمنية لجهاز اللي فاتح النظام - فلو استخدمنا setDate/getDate (محلي) هنا، أي مستخدم جهازه
 // مظبوط على منطقة زمنية غير منطقة مصر ممكن ياخد نتيجة تزيح يوم كامل.
+const DARK_MODE_CSS = `
+html.vms-dark{filter:invert(1) hue-rotate(180deg);background:#fff;color-scheme:dark}
+html.vms-dark img,html.vms-dark video,html.vms-dark canvas,html.vms-dark [style*="gradient"],html.vms-dark [class*="bg-gradient"],html.vms-dark [data-vms-keep]{filter:invert(1) hue-rotate(180deg)}
+html.vms-dark [data-vms-shell]{filter:none !important}
+html.vms-dark [style*="gradient"]:not([data-vms-shell]) [style*="gradient"],html.vms-dark [style*="gradient"]:not([data-vms-shell]) [class*="bg-gradient"],html.vms-dark [class*="bg-gradient"] [style*="gradient"],html.vms-dark [class*="bg-gradient"] [class*="bg-gradient"],html.vms-dark [style*="gradient"]:not([data-vms-shell]) img,html.vms-dark [class*="bg-gradient"] img,html.vms-dark [data-vms-keep] img,html.vms-dark [data-vms-keep] [style*="gradient"],html.vms-dark [data-vms-keep] [class*="bg-gradient"]{filter:none}
+`;
+
+// أول يوم في الشهر بالتوقيت المحلي (من غير toISOString اللي بيرجّع اليوم اللي قبله في مصر لأنها قدام UTC)
+const monthStartKey = (date: Date = new Date()): string => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-01`;
+// النسخ القديمة كانت بتخزن "أول الشهر" مُزاحًا يوم لورا (آخر يوم في الشهر اللي قبله)، فبنرجّعه لأول الشهر الصح عشان ما يحصلش خصم/إضافة مرتين
+const normalizeAccrualKey = (value: any): string => {
+  const key = normalizeDateKey(value);
+  if (!key) return "";
+  const next = new Date(key + "T00:00:00Z");
+  next.setUTCDate(next.getUTCDate() + 1);
+  return next.getUTCDate() === 1 ? next.toISOString().slice(0, 10) : key;
+};
+
 const getCalculatedDates = (startDate: string, days: number) => {
   if (!startDate || !days) return { end: "", back: "" };
   const start = new Date(startDate + "T00:00:00Z");
@@ -1212,6 +1226,64 @@ const lpCheck = (items: LPItem[], subs: any[], cfg: LPCfg, nameOf: (id: string) 
   }
   return out;
 };
+// قائمة اختيار بديل مع بحث: نفس الشكل (select) + خانة بحث بالاسم أو الكود تفلتر القائمة، وعند بقاء نتيجة واحدة بتتحدد تلقائيًا
+const LPSubPicker = ({ options, value, onChange, inputStyle, dataLp }: { options: { id: string; name: string; code?: string; mark?: boolean }[]; value: string; onChange: (v: string) => void; inputStyle: any; dataLp?: string }) => {
+  const [q, setQ] = React.useState("");
+  const prevVal = React.useRef(value);
+  React.useEffect(() => { if (prevVal.current && !value) setQ(""); prevVal.current = value; }, [value]);
+  const norm = (t: any) => String(t ?? "").toLowerCase().replace(/[أإآ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه").replace(/[\u064B-\u0652]/g, "").trim();
+  const nq = norm(q);
+  const shown = nq ? options.filter(o => norm(o.name).includes(nq) || norm(o.code).includes(nq)) : options;
+  const list = value && !shown.some(o => o.id === value) ? [...shown, ...options.filter(o => o.id === value)] : shown;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 0 }}>
+      <input data-lp={dataLp ? dataLp + "-q" : undefined} type="search" placeholder="🔍 ابحث بالاسم أو الكود" value={q}
+        onChange={ev => { const v = ev.target.value; setQ(v); const n = norm(v); if (n) { const m = options.filter(o => norm(o.name).includes(n) || norm(o.code).includes(n)); if (m.length === 1) onChange(m[0].id); } }}
+        style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
+      <select data-lp={dataLp} style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} value={value} onChange={ev => onChange(ev.target.value)}>
+        <option value="">{nq ? `اختر بديل... (${shown.length} نتيجة)` : "اختر بديل..."}</option>
+        {list.map(o => <option key={o.id} value={o.id}>{o.name}{o.mark ? " ·" : ""}</option>)}
+      </select>
+    </div>
+  );
+};
+// تخطيط بالدفعات: الموظفون (الأقرب لحد الأيام أولاً) يتقسموا على دفعات، وكل دفعة بتنزل خلال "نافذة" أيام قليلة (مش في نفس اليوم)،
+// والدفعة اللي بعدها تبدأ لما آخر واحد في الدفعة اللي قبلها يرجع (+ فاصل اختياري). الحد 20 والتداخل مع البدلاء تحذيرات بس.
+const lpBatchPlan = (opts: { employees: any[]; items: LPItem[]; cfg: LPCfg; from: string; daysEach: number; batchSize: number; windowDays: number; gap: number; assign?: Record<string, number>; fixed?: Record<string, { start: string; days: number }> }) => {
+  const { employees, items, cfg, from, daysEach } = opts; const assign = opts.assign || {}; const fixed = opts.fixed || {};
+  const size = Math.max(1, Math.floor(opts.batchSize) || 1); const W = Math.max(1, Math.floor(opts.windowDays) || 1); const gap = Math.max(0, Math.floor(opts.gap) || 0);
+  const byEmp: Record<string, LPItem[]> = {}; items.forEach(it => { (byEmp[it.employee_id] = byEmp[it.employee_id] || []).push(it); });
+  const ready: any[] = []; const skipped: any[] = [];
+  employees.forEach(e => {
+    const id = String(e.id); const r = lpReturnBefore(e, byEmp[id] || [], lpAdd(from, 3650));
+    const L = Math.min(daysEach, Math.floor(Number(e.balance) || 0));
+    if (!r) skipped.push({ employee_id: id, r: "", start: "", days: L, note: "لا يوجد تاريخ عودة أو تعيين للموظف" });
+    else if (L < 1) skipped.push({ employee_id: id, r, start: "", days: 0, note: "الرصيد لا يكفي" });
+    else ready.push({ id, r, L, latest: lpAdd(r, cfg.maxDays + 1), minS: lpAdd(r, 2), name: String(e.name || "") });
+  });
+  ready.sort((a, b) => a.latest.localeCompare(b.latest) || a.name.localeCompare(b.name));
+  const out: any[] = []; let base = from;
+  // توزيع الموظفين على الدفعات: التلقائي بالترتيب، أو حسب اختيار المستخدم (assign) مع الإبقاء على ترقيم الدفعات
+  const groups: Record<number, any[]> = {};
+  ready.forEach((m, idx) => { const bn = assign[m.id] > 0 ? Math.floor(assign[m.id]) : Math.floor(idx / size) + 1; (groups[bn] = groups[bn] || []).push(m); });
+  Object.keys(groups).map(Number).sort((a, b) => a - b).forEach(bn => {
+    const members = groups[bn]; let lastBack = base;
+    members.forEach((m, j) => {
+      const fx = fixed[m.id];
+      const want = lpAdd(base, Math.floor((j * W) / members.length)); const start = fx ? fx.start : (want < m.minS ? m.minS : want); const L = fx ? fx.days : m.L;
+      const notes: string[] = [];
+      if (fx) notes.push("تاريخ معدّل يدويًا");
+      else if (start > want) notes.push("اتأخر عن موعده في الدفعة لأن هذا أقرب موعد مسموح بعد عودته");
+      if (start > m.latest) notes.push(`⚠ يتجاوز الحد بـ ${lpDiff(m.latest, start)} يوم (تحذير فقط، آخر موعد ${m.latest})`);
+      if (L < daysEach && !fx) notes.push(`المدة ${L} يوم (حسب الرصيد)`);
+      const back = lpAdd(start, L); if (back > lastBack) lastBack = back;
+      out.push({ employee_id: m.id, r: m.r, start, days: L, batch: bn, manual: !!fx, note: notes.join(" · ") });
+    });
+    base = lpAdd(lastBack, gap);
+  });
+  return [...out, ...skipped];
+};
+const LP_BATCH_COLORS = [{ bg: "#e0e7ff", fg: "#3730a3" }, { bg: "#d1fae5", fg: "#065f46" }, { bg: "#fef3c7", fg: "#92400e" }, { bg: "#fce7f3", fg: "#9d174d" }, { bg: "#cffafe", fg: "#155e75" }, { bg: "#ede9fe", fg: "#5b21b6" }];
 const lpSuggest = (opts: { employees: any[]; items: LPItem[]; subs: any[]; cfg: LPCfg; from: string; to: string; daysEach: number; nameOf: (id: string) => string; today: string }) => {
   const { employees, subs, cfg, from, to, daysEach, nameOf, today } = opts;
   const items: LPItem[] = [...opts.items]; const result: any[] = [];
@@ -1328,7 +1400,7 @@ const LeavePlanScreen = ({ employees, departments, requests, vacationTypes, subs
   const todayS = new Date().toISOString().slice(0, 10);
   const [local, setLocal] = React.useState<LPCfg>(cfg); const [customMax, setCustomMax] = React.useState("");
   React.useEffect(() => { setLocal(cfg); }, [cfg]);
-  const [pFrom, setPFrom] = React.useState(lpAdd(todayS, 1)); const [pTo, setPTo] = React.useState(lpAdd(todayS, 120)); const [pDays, setPDays] = React.useState(14);
+  const [pFrom, setPFrom] = React.useState(lpAdd(todayS, 1)); const [pTo, setPTo] = React.useState(lpAdd(todayS, 120)); const [pDays, setPDays] = React.useState(14); const [pMode, setPMode] = React.useState<"auto" | "batch">("auto"); const [pBatchSize, setPBatchSize] = React.useState(4); const [pWindow, setPWindow] = React.useState(3); const [pGap, setPGap] = React.useState(0); const [batchCfg, setBatchCfg] = React.useState<any>(null);
   const [pDept, setPDept] = React.useState("all"); const [pType, setPType] = React.useState<string>("");
   const [rows, setRows] = React.useState<any[]>([]); const [busy, setBusy] = React.useState(false);
   React.useEffect(() => { if (!pType && vacationTypes?.length) setPType(String(vacationTypes[0].id)); }, [vacationTypes]);
@@ -1379,13 +1451,36 @@ const LeavePlanScreen = ({ employees, departments, requests, vacationTypes, subs
     setTimeout(() => {
       try {
         const t0 = Date.now();
-        const res = lpSuggest({ employees: pool, items: existing, subs, cfg, from: pFrom, to: pTo, daysEach: Number(pDays) || 1, nameOf, today: todayS });
+        const res = pMode === "batch"
+          ? lpBatchPlan({ employees: pool, items: existing, cfg, from: pFrom, daysEach: Number(pDays) || 1, batchSize: Number(pBatchSize) || 1, windowDays: Number(pWindow) || 1, gap: Number(pGap) || 0 })
+          : lpSuggest({ employees: pool, items: existing, subs, cfg, from: pFrom, to: pTo, daysEach: Number(pDays) || 1, nameOf, today: todayS });
         setRows(res); setSelP([]);
+        setBatchCfg(pMode === "batch" ? { empIds: pool.map((e: any) => String(e.id)), from: pFrom, daysEach: Number(pDays) || 1, size: Number(pBatchSize) || 1, win: Number(pWindow) || 1, gap: Number(pGap) || 0 } : null);
         const okN = res.filter((r: any) => r.start).length;
-        setPlanMsg(res.length === 0 ? "ℹ لا يوجد موظفين لاقتراح إجازات لهم." : okN === 0 ? `ℹ اتحسبت الخطة لكن مفيش موظف اتحدد له موعد (${res.length} موظف). شوف عمود الملاحظات لكل موظف.` : `✓ تم اقتراح ${okN} إجازة من ${res.length} موظف (${((Date.now() - t0) / 1000).toFixed(1)} ثانية).`);
+        setPlanMsg(res.length === 0 ? "ℹ لا يوجد موظفين لاقتراح إجازات لهم." : okN === 0 ? `ℹ اتحسبت الخطة لكن مفيش موظف اتحدد له موعد (${res.length} موظف). شوف عمود الملاحظات لكل موظف.` : `✓ تم اقتراح ${okN} إجازة من ${res.length} موظف${pMode === "batch" ? ` على ${new Set(res.filter((r: any) => r.batch).map((r: any) => r.batch)).size} دفعة` : ""} (${((Date.now() - t0) / 1000).toFixed(1)} ثانية).`);
       } catch (err: any) { console.error(err); setPlanMsg("❌ حصل خطأ أثناء حساب الخطة: " + (err?.message || "غير معروف")); }
       setSuggesting(false);
     }, 30);
+  };
+  // إعادة ترتيب الدفعات بعد نقل موظف أو تبديل: المواعيد بتتحسب من جديد حسب قواعد الدفعة، والتواريخ المعدّلة يدويًا بتفضل زي ما هي
+  const relayoutBatches = (next: any[], msg: string) => {
+    if (!batchCfg) return;
+    const assign: Record<string, number> = {}; const fixed: Record<string, { start: string; days: number }> = {};
+    next.forEach(r => { if (r.batch) assign[r.employee_id] = r.batch; if (r.manual && r.start) fixed[r.employee_id] = { start: r.start, days: Number(r.days) || 1 }; });
+    const pool = employees.filter((e: any) => batchCfg.empIds.includes(String(e.id)));
+    setRows(lpBatchPlan({ employees: pool, items: existing, cfg, from: batchCfg.from, daysEach: batchCfg.daysEach, batchSize: batchCfg.size, windowDays: batchCfg.win, gap: batchCfg.gap, assign, fixed }));
+    setPlanMsg("✓ " + msg);
+  };
+  const moveToBatch = (id: string, bn: number) => relayoutBatches(rows.map(r => r.employee_id === id ? { ...r, batch: bn, manual: false } : r), `تم نقل الموظف إلى دفعة ${bn} وإعادة حساب المواعيد (المواعيد المعدّلة يدويًا لباقي الموظفين ثابتة).`);
+  const swapSelected = () => {
+    if (selP.length !== 2) return setPlanMsg("⚠ حدد موظفين اتنين بالظبط (من مربعات الاختيار) علشان تبدّل بينهم.");
+    const [a, b] = selP.map(id => rows.find(r => r.employee_id === id));
+    if (!a || !b || !a.batch || !b.batch) return setPlanMsg("⚠ التبديل بين موظفين ليهم دفعات في الخطة بس.");
+    if (a.batch === b.batch) {
+      const next = rows.map(r => r.employee_id === a.employee_id ? { ...r, start: b.start, manual: true } : r.employee_id === b.employee_id ? { ...r, start: a.start, manual: true } : r);
+      setRows(next); setPlanMsg("✓ تم تبديل موعدي النزول بين الاتنين داخل نفس الدفعة."); return;
+    }
+    relayoutBatches(rows.map(r => r.employee_id === a.employee_id ? { ...r, batch: b.batch, manual: false } : r.employee_id === b.employee_id ? { ...r, batch: a.batch, manual: false } : r), `تم التبديل: كل واحد انتقل لدفعة التاني وإعادة حساب المواعيد.`);
   };
   const approvePlan = async () => {
     const ok = rows.filter(r => r.start && r.days > 0);
@@ -1440,7 +1535,8 @@ const LeavePlanScreen = ({ employees, departments, requests, vacationTypes, subs
   const futurePending = (ids: string[]) => requests.filter((r: any) => ids.includes(String(r.employee_id)) && r.status === "pending" && String(r.effective_start_date || r.start_date).slice(0, 10) >= todayS);
   const viewData = () => { const src = selV.length ? statusRows.filter((x: any) => selV.includes(String(x.e.id))) : statusRows; return { headers: ["الموظف", "القسم", "آخر عودة", "أيام العمل", "المتبقي للحد", "الحالة", "الإجازة القادمة"], rows: src.map((x: any) => x.kind === "work" ? [x.e.name, deptName(x.e), x.r, x.worked, x.left, stColor(x.left).label, x.next ? `${x.next.start} (${x.next.days} يوم${x.next.pending ? "، معلّقة" : ""})` : "غير مجدولة"] : x.kind === "away" ? [x.e.name, deptName(x.e), "", "", "", "في إجازة", `عودة ${x.until}`] : [x.e.name, deptName(x.e), "", "", "", "لا يوجد تاريخ عودة/تعيين", ""]) }; };
   const subsData = () => { const src = selS.length ? list.filter((e: any) => selS.includes(String(e.id))) : list; return { headers: ["الموظف", "الكود", "القسم", "البدلاء"], rows: src.map((e: any) => [e.name, e.code, deptName(e), subsOf(e.id).map((s: any) => nameOf(s.substitute_id)).join("، ") || "بدون بديل"]) }; };
-  const planData = () => { const src = selP.length ? rows.filter(r => selP.includes(r.employee_id)) : rows; return { headers: ["الموظف", "القسم", "البدلاء", "آخر عودة", "بداية الإجازة", "الأيام", "العودة", "أيام العمل قبل النزول", "ملاحظة"], rows: src.map(r => { const emp = employees.find((e: any) => String(e.id) === r.employee_id); return [emp?.name, emp ? deptName(emp) : "", subsOf(r.employee_id).map((s: any) => nameOf(s.substitute_id)).join("، ") || "بدون", r.r || "", r.start || "", r.start ? r.days : "", r.start ? lpAdd(r.start, Number(r.days) || 0) : "", r.start && r.r ? lpDiff(r.r, r.start) - 1 : "", r.note || ""]; }) }; };
+  const planData = () => { const src = selP.length ? rows.filter(r => selP.includes(r.employee_id)) : rows; const hb = rows.some(x => x.batch); const d0 = planData0(); return hb ? { headers: [...d0.headers, "الدفعة"], rows: d0.rows.map((x: any[], i: number) => [...x, src[i]?.batch ? "دفعة " + src[i].batch : ""]) } : d0; };
+  const planData0 = () => { const src = selP.length ? rows.filter(r => selP.includes(r.employee_id)) : rows; return { headers: ["الموظف", "القسم", "البدلاء", "آخر عودة", "بداية الإجازة", "الأيام", "العودة", "أيام العمل قبل النزول", "ملاحظة"], rows: src.map(r => { const emp = employees.find((e: any) => String(e.id) === r.employee_id); return [emp?.name, emp ? deptName(emp) : "", subsOf(r.employee_id).map((s: any) => nameOf(s.substitute_id)).join("، ") || "بدون", r.r || "", r.start || "", r.start ? r.days : "", r.start ? lpAdd(r.start, Number(r.days) || 0) : "", r.start && r.r ? lpDiff(r.r, r.start) - 1 : "", r.note || ""]; }) }; };
   const deleteViewSel = async () => {
     const pend = futurePending(selV);
     if (!pend.length) return alert("لا توجد طلبات إجازة معلّقة مجدولة للموظفين المحددين. الإجازات المعتمدة لا تُحذف من هنا.");
@@ -1550,10 +1646,8 @@ const LeavePlanScreen = ({ employees, departments, requests, vacationTypes, subs
                   <td style={td}>{deptName(e) || "-"}</td>
                   <td style={td}>{mine.length === 0 ? <span style={{ color: "#dc2626", fontWeight: 800, fontSize: 12 }}>بدون بديل</span> : <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "center" }}>{mine.map((s: any) => <span key={s.id} style={{ background: "#eef2ff", color: "#4338ca", borderRadius: 99, padding: "3px 10px", fontSize: 12, fontWeight: 800, display: "inline-flex", gap: 6 }}>{nameOf(s.substitute_id)}{canEdit && <b style={{ cursor: "pointer", color: "#e11d48" }} onClick={() => delSub(s.id)}>✕</b>}</span>)}</div>}</td>
                   {canEdit && <td style={td}><div style={{ display: "flex", gap: 6, justifyContent: "center" }}>
-                    <select style={{ ...inp, padding: "6px 8px", maxWidth: 170 }} value={addFor[String(e.id)] || ""} onChange={ev => setAddFor({ ...addFor, [String(e.id)]: ev.target.value })}>
-                      <option value="">اختر بديل...</option>
-                      {employees.filter((x: any) => x.id !== e.id && !mine.some((s: any) => String(s.substitute_id) === String(x.id))).sort((a: any, b: any) => (a.department_id === e.department_id ? 0 : 1) - (b.department_id === e.department_id ? 0 : 1)).map((x: any) => <option key={x.id} value={String(x.id)}>{x.name}{x.department_id === e.department_id ? " ·" : ""}</option>)}
-                    </select>
+                    <div style={{ width: 190 }}><LPSubPicker inputStyle={{ ...inp, padding: "6px 8px" }} value={addFor[String(e.id)] || ""} onChange={v => setAddFor({ ...addFor, [String(e.id)]: v })}
+                      options={employees.filter((x: any) => x.id !== e.id && !mine.some((s: any) => String(s.substitute_id) === String(x.id))).sort((a: any, b: any) => (a.department_id === e.department_id ? 0 : 1) - (b.department_id === e.department_id ? 0 : 1)).map((x: any) => ({ id: String(x.id), name: String(x.name), code: x.code, mark: x.department_id === e.department_id }))} /></div>
                     <button style={{ ...btn("#4f46e5"), padding: "6px 12px" }} onClick={() => addSub(String(e.id))}>＋</button></div></td>}
                   {canEdit && <td style={td}><button data-lp="edit" title="تعديل" style={{ background: "#eef2ff", border: "none", borderRadius: 10, padding: "6px 10px", cursor: "pointer", fontSize: 14 }} onClick={() => openEdit(String(e.id), "subs")}>✏️</button></td>}
                 </tr>);
@@ -1583,34 +1677,42 @@ const LeavePlanScreen = ({ employees, departments, requests, vacationTypes, subs
       {tab === "plan" && (
         <div style={{ display: "grid", gap: 16 }}>
           <div style={{ ...card, display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
-            <label style={{ fontSize: 12, fontWeight: 800 }}>من<br /><input style={inp} type="date" value={pFrom} onChange={e => setPFrom(e.target.value)} /></label>
-            <label style={{ fontSize: 12, fontWeight: 800 }}>إلى<br /><input style={inp} type="date" value={pTo} onChange={e => setPTo(e.target.value)} /></label>
+            <label style={{ fontSize: 12, fontWeight: 800 }}>طريقة التوزيع<br /><select data-lp="p-mode" style={inp} value={pMode} onChange={e => setPMode(e.target.value as any)}><option value="auto">تلقائي (لكل موظف أنسب موعد)</option><option value="batch">على دفعات</option></select></label>
+            <label style={{ fontSize: 12, fontWeight: 800 }}>{pMode === "batch" ? "أول دفعة تبدأ يوم" : "من"}<br /><input style={inp} type="date" value={pFrom} onChange={e => setPFrom(e.target.value)} /></label>
+            {pMode === "auto" && <label style={{ fontSize: 12, fontWeight: 800 }}>إلى<br /><input style={inp} type="date" value={pTo} onChange={e => setPTo(e.target.value)} /></label>}
+            {pMode === "batch" && <>
+              <label style={{ fontSize: 12, fontWeight: 800 }}>عدد موظفي الدفعة<br /><input data-lp="p-bsize" style={{ ...inp, width: 90 }} type="number" min={1} value={pBatchSize} onChange={e => setPBatchSize(Number(e.target.value))} /></label>
+              <label style={{ fontSize: 12, fontWeight: 800 }}>نافذة النزول (أيام)<br /><input data-lp="p-win" style={{ ...inp, width: 90 }} type="number" min={1} value={pWindow} onChange={e => setPWindow(Number(e.target.value))} /></label>
+              <label style={{ fontSize: 12, fontWeight: 800 }}>فاصل بين الدفعات (أيام)<br /><input data-lp="p-gap" style={{ ...inp, width: 90 }} type="number" min={0} value={pGap} onChange={e => setPGap(Number(e.target.value))} /></label>
+            </>}
             <label style={{ fontSize: 12, fontWeight: 800 }}>أقصى أيام إجازة (تقل حسب الرصيد)<br /><input style={{ ...inp, width: 90 }} type="number" min={1} value={pDays} onChange={e => setPDays(Number(e.target.value))} /></label>
             <label style={{ fontSize: 12, fontWeight: 800 }}>القسم<br /><select style={inp} value={pDept} onChange={e => setPDept(e.target.value)}><option value="all">كل الأقسام</option>{departments.map((d: any) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}</select></label>
             <label style={{ fontSize: 12, fontWeight: 800 }}>نوع الإجازة<br /><select style={inp} value={pType} onChange={e => setPType(e.target.value)}>{vacationTypes.map((t: any) => <option key={t.id} value={String(t.id)}>{t.name}</option>)}</select></label>
             <button style={btn("linear-gradient(135deg,#4f46e5,#7c3aed)")} disabled={suggesting} onClick={runSuggest}>{suggesting ? "⏳ جاري حساب الخطة..." : "✨ اقترح خطة"}</button>
+            {pMode === "batch" && <div style={{ flexBasis: "100%", fontSize: 12, fontWeight: 700, color: "#64748b" }}>كل دفعة بتنزل على أيام متقاربة خلال "نافذة النزول" (مش نفس اليوم)، والدفعة اللي بعدها تبدأ لما آخر واحد في الدفعة السابقة يرجع (+ الفاصل). تجاوز حد {cfg.maxDays} يوم والتداخل مع البدلاء بيظهروا كتحذير بس، ولا شيء يتحفظ إلا بعد "اعتماد الخطة".</div>}
             {planMsg && <div style={{ flexBasis: "100%", fontSize: 13, fontWeight: 800, color: planMsg.startsWith("✓") ? "#059669" : planMsg.startsWith("ℹ") ? "#475569" : "#dc2626" }}>{planMsg}</div>}
           </div>
           {rows.length > 0 && (
             <div style={card}>
               <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
                 <div><b style={{ color: "#1e293b" }}>الخطة المقترحة ({rows.filter(r => r.start).length} من {rows.length})</b><div style={{ fontSize: 12, fontWeight: 700, color: propWarn.length > 0 ? "#dc2626" : "#059669" }}>{propWarn.length > 0 ? `⚠ ${propWarn.length} تحذير جديد بعد تعديلاتك` : "✓ لا توجد مخالفات جديدة"}</div></div>
+                {canEdit && rows.some(x => x.batch) && <button data-lp="swap" style={btn("#7c3aed")} onClick={swapSelected}>⇄ تبديل بين المحدَّدين</button>}
                 {canEdit && <button style={btn("#059669")} disabled={busy} onClick={approvePlan}>{busy ? "..." : "اعتماد الخطة (إنشاء طلبات معلّقة)"}</button>}
               </div>
               <LPBar count={selP.length} total={rows.length} data={planData} title="خطة الإجازات المقترحة" canDelete={canEdit} deleteLabel="حذف المحدد من الخطة" onDelete={deletePlanSel} />
               <div style={{ overflowX: "auto" }}>
                 <table style={{ width: "100%", borderCollapse: "collapse", border: "2px solid #94a3b8", fontSize: 13, backgroundColor: "#fff" }}>
-                  <thead><tr><th style={{ ...th, width: 40 }}><input type="checkbox" style={cbS} checked={rows.length > 0 && rows.every(r => selP.includes(r.employee_id))} onChange={() => togAll(selP, setSelP, rows.map(r => r.employee_id))} /></th><th style={th}>الموظف</th><th style={th}>القسم</th><th style={th}>البدلاء</th><th style={th}>آخر عودة</th><th style={th}>بداية الإجازة</th><th style={th}>الأيام</th><th style={th}>العودة</th><th style={th}>أيام العمل قبل النزول</th><th style={th}>ملاحظة</th>{canEdit && <th style={th}>تعديل</th>}</tr></thead>
+                  <thead><tr><th style={{ ...th, width: 40 }}><input type="checkbox" style={cbS} checked={rows.length > 0 && rows.every(r => selP.includes(r.employee_id))} onChange={() => togAll(selP, setSelP, rows.map(r => r.employee_id))} /></th><th style={th}>الموظف</th>{rows.some(x => x.batch) && <th style={th}>الدفعة</th>}<th style={th}>القسم</th><th style={th}>البدلاء</th><th style={th}>آخر عودة</th><th style={th}>بداية الإجازة</th><th style={th}>الأيام</th><th style={th}>العودة</th><th style={th}>أيام العمل قبل النزول</th><th style={th}>ملاحظة</th>{canEdit && <th style={th}>تعديل</th>}</tr></thead>
                   <tbody>{rows.map((r, i) => {
                     const emp = employees.find((e: any) => String(e.id) === r.employee_id); const wd = r.start && r.r ? lpDiff(r.r, r.start) - 1 : 0;
                     const mine = propWarn.filter(w => w.employee_id === r.employee_id || w.msg.includes(nameOf(r.employee_id)));
                     return (<tr key={r.employee_id} style={{ background: mine.length > 0 ? "#fef2f2" : i % 2 ? "#fafafa" : "white" }}>
                       <td style={td}><input type="checkbox" style={cbS} checked={selP.includes(r.employee_id)} onChange={() => tog(selP, setSelP, r.employee_id)} /></td>
-                      <td style={{ ...td, fontWeight: 800 }}>{emp?.name}</td><td style={td}>{emp ? deptName(emp) : ""}</td>
+                      <td style={{ ...td, fontWeight: 800 }}>{emp?.name}</td>{rows.some(x => x.batch) && <td style={td}>{r.batch ? (canEdit ? <select data-lp="batch-sel" value={r.batch} onChange={e => moveToBatch(r.employee_id, Number(e.target.value))} style={{ background: LP_BATCH_COLORS[(r.batch - 1) % LP_BATCH_COLORS.length].bg, color: LP_BATCH_COLORS[(r.batch - 1) % LP_BATCH_COLORS.length].fg, border: "none", borderRadius: 99, padding: "4px 8px", fontSize: 12, fontWeight: 900, cursor: "pointer" }}>{Array.from({ length: Math.max(...rows.map(x => x.batch || 0)) + 1 }, (_, n) => n + 1).map(n => <option key={n} value={n}>{n > Math.max(...rows.map(x => x.batch || 0)) ? `دفعة ${n} (جديدة)` : `دفعة ${n}`}</option>)}</select> : <span style={{ background: LP_BATCH_COLORS[(r.batch - 1) % LP_BATCH_COLORS.length].bg, color: LP_BATCH_COLORS[(r.batch - 1) % LP_BATCH_COLORS.length].fg, borderRadius: 99, padding: "3px 12px", fontSize: 12, fontWeight: 900, whiteSpace: "nowrap" }}>دفعة {r.batch}</span>) : "-"}</td>}<td style={td}>{emp ? deptName(emp) : ""}</td>
                       <td style={{ ...td, fontSize: 12 }}>{subsOf(r.employee_id).map((s: any) => nameOf(s.substitute_id)).join("، ") || <span style={{ color: "#dc2626" }}>بدون</span>}</td>
                       <td style={{ ...td, fontSize: 12 }}>{r.r || "-"}</td>
-                      <td style={td}><input style={{ ...inp, padding: "5px 8px" }} type="date" disabled={!canEdit} value={r.start} onChange={e => setRows(rows.map((x, j) => j === i ? { ...x, start: e.target.value } : x))} /></td>
-                      <td style={td}><input style={{ ...inp, padding: "5px 8px", width: 70 }} type="number" min={1} disabled={!canEdit} value={r.days} onChange={e => setRows(rows.map((x, j) => j === i ? { ...x, days: Number(e.target.value) } : x))} /></td>
+                      <td style={td}><input style={{ ...inp, padding: "5px 8px" }} type="date" disabled={!canEdit} value={r.start} onChange={e => setRows(rows.map((x, j) => j === i ? { ...x, start: e.target.value, manual: x.batch ? true : x.manual } : x))} /></td>
+                      <td style={td}><input style={{ ...inp, padding: "5px 8px", width: 70 }} type="number" min={1} disabled={!canEdit} value={r.days} onChange={e => setRows(rows.map((x, j) => j === i ? { ...x, days: Number(e.target.value), manual: x.batch ? true : x.manual } : x))} /></td>
                       <td style={{ ...td, fontSize: 12 }}>{r.start ? lpAdd(r.start, Number(r.days) || 0) : "-"}</td>
                       <td style={{ ...td, fontWeight: 900, color: wd > cfg.maxDays ? "#dc2626" : "#059669" }}>{r.start ? wd : "-"}</td>
                       <td style={{ ...td, fontSize: 12, color: r.start ? "#64748b" : "#dc2626", fontWeight: 700 }}>{r.note || (r.start ? "✓" : "")}</td>
@@ -1635,10 +1737,8 @@ const LeavePlanScreen = ({ employees, departments, requests, vacationTypes, subs
               {subsOf(editEmp.id).map((s: any) => <span key={s.id} style={{ background: "#eef2ff", color: "#4338ca", borderRadius: 99, padding: "4px 12px", fontSize: 12, fontWeight: 800, display: "inline-flex", gap: 6, alignItems: "center" }}>{nameOf(s.substitute_id)}<button title="حذف البديل" onClick={() => delSub(s.id)} style={{ background: "none", border: "none", color: "#dc2626", cursor: "pointer", fontWeight: 900 }}>✕</button></span>)}
             </div>
             <div style={{ display: "flex", gap: 6, marginBottom: 18 }}>
-              <select data-lp="m-sub" style={{ ...inp, flex: 1 }} value={mAdd} onChange={e => setMAdd(e.target.value)}>
-                <option value="">اختر بديل...</option>
-                {employees.filter((x: any) => x.id !== editEmp.id && !subsOf(editEmp.id).some((s: any) => String(s.substitute_id) === String(x.id))).sort((a: any, b: any) => (a.department_id === editEmp.department_id ? 0 : 1) - (b.department_id === editEmp.department_id ? 0 : 1)).map((x: any) => <option key={x.id} value={String(x.id)}>{x.name}</option>)}
-              </select>
+              <LPSubPicker dataLp="m-sub" inputStyle={inp} value={mAdd} onChange={setMAdd}
+                options={employees.filter((x: any) => x.id !== editEmp.id && !subsOf(editEmp.id).some((s: any) => String(s.substitute_id) === String(x.id))).sort((a: any, b: any) => (a.department_id === editEmp.department_id ? 0 : 1) - (b.department_id === editEmp.department_id ? 0 : 1)).map((x: any) => ({ id: String(x.id), name: String(x.name), code: x.code }))} />
               <button data-lp="m-subadd" style={btn("#4f46e5")} onClick={async () => { if (!mAdd) return; const { error } = await supabase.from("employee_substitutes").insert([{ employee_id: String(editEmp.id), substitute_id: String(mAdd) }]); if (error) return alert("تعذر إضافة البديل: " + error.message); setMAdd(""); reload(); }}>＋ إضافة</button>
             </div>
             <div style={{ fontWeight: 900, fontSize: 13, marginBottom: 8 }}>{edit.ctx === "plan" ? "إجازة الخطة المقترحة" : "الإجازة القادمة"}</div>
@@ -1646,8 +1746,8 @@ const LeavePlanScreen = ({ employees, departments, requests, vacationTypes, subs
               <div style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 14, padding: "12px 16px", fontSize: 12, fontWeight: 700, color: "#475569" }}>إجازة معتمدة من {String(editReq.start_date).slice(0, 10)} لمدة {editReq.days} يوم. تعديل المعتمدة يتم من شاشة الطلبات.</div>
             ) : (
               <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
-                <label style={{ fontSize: 12, fontWeight: 800 }}>بداية الإجازة<br /><input data-lp="m-start" style={inp} type="date" value={mStart} onChange={e => { setMStart(e.target.value); if (edit.ctx === "plan") setRows(rows.map(x => x.employee_id === edit.id ? { ...x, start: e.target.value } : x)); }} /></label>
-                <label style={{ fontSize: 12, fontWeight: 800 }}>الأيام (الرصيد {Math.floor(Number(editEmp.balance) || 0)})<br /><input data-lp="m-days" style={{ ...inp, width: 90 }} type="number" min={1} value={mDays} onChange={e => { setMDays(Number(e.target.value)); if (edit.ctx === "plan") setRows(rows.map(x => x.employee_id === edit.id ? { ...x, days: Number(e.target.value) } : x)); }} /></label>
+                <label style={{ fontSize: 12, fontWeight: 800 }}>بداية الإجازة<br /><input data-lp="m-start" style={inp} type="date" value={mStart} onChange={e => { setMStart(e.target.value); if (edit.ctx === "plan") setRows(rows.map(x => x.employee_id === edit.id ? { ...x, start: e.target.value, manual: x.batch ? true : x.manual } : x)); }} /></label>
+                <label style={{ fontSize: 12, fontWeight: 800 }}>الأيام (الرصيد {Math.floor(Number(editEmp.balance) || 0)})<br /><input data-lp="m-days" style={{ ...inp, width: 90 }} type="number" min={1} value={mDays} onChange={e => { setMDays(Number(e.target.value)); if (edit.ctx === "plan") setRows(rows.map(x => x.employee_id === edit.id ? { ...x, days: Number(e.target.value), manual: x.batch ? true : x.manual } : x)); }} /></label>
                 {edit.ctx !== "plan" && (editReq
                   ? <button data-lp="m-save" style={btn("#059669")} onClick={async () => { if (await onUpdateRequest(editReq.id, { start_date: mStart, days: Number(mDays) })) setEdit(null); }}>💾 حفظ التعديل</button>
                   : <button data-lp="m-create" style={btn("#059669")} onClick={async () => { if (await onCreateRequests([{ employee_id: String(editEmp.id), start_date: mStart, days: Number(mDays), vacation_type_id: pType || String(vacationTypes?.[0]?.id || "") }])) setEdit(null); }}>إنشاء طلب إجازة معلّق</button>)}
@@ -2033,6 +2133,16 @@ const VacationManagementSystem = () => {
   const [returnData, setReturnData] = useState<any>(null);
   const [showLatenessModal, setShowLatenessModal] = useState(false);
   const [latenessData, setLatenessData] = useState<any>(null);
+  const [darkMode, setDarkMode] = useState<boolean>(() => { try { return localStorage.getItem("vms_theme") === "dark"; } catch { return false; } });
+  useEffect(() => {
+    let tag = document.getElementById("vms-dark-css") as HTMLStyleElement | null;
+    if (!tag) { tag = document.createElement("style"); tag.id = "vms-dark-css"; tag.textContent = DARK_MODE_CSS; document.head.appendChild(tag); }
+    document.documentElement.classList.toggle("vms-dark", darkMode);
+    try { localStorage.setItem("vms_theme", darkMode ? "dark" : "light"); } catch {}
+  }, [darkMode]);
+  const [editReturnData, setEditReturnData] = useState<any>(null);
+  const [editReturnForm, setEditReturnForm] = useState<any>({ actual_return_date: "", vacation_type_id: "", mode: "plain", reason: "" });
+  const [editReturnSaving, setEditReturnSaving] = useState(false);
   const [latenessForm, setLatenessForm] = useState({ vacation_type_id: "", notes: "", actual_return_date: "" });
   const [showAddDept, setShowAddDept] = useState(false);
   const [showAddBranch, setShowAddBranch] = useState(false);
@@ -2140,15 +2250,6 @@ const VacationManagementSystem = () => {
   const [showSeasonalEventForm, setShowSeasonalEventForm] = useState(false);
   const [seasonalEventForm, setSeasonalEventForm] = useState({ name:"", start_date:"", end_date:"", annual:false, priority:10, accent:"#6366f1" });
   const [seasonalEventDraft, setSeasonalEventDraft] = useState<any>(null);
-  // ===== المساعد الذكي وتقارير اليوم =====
-  const [showAIAssistant, setShowAIAssistant] = useState(false);
-  const [aiDraft, setAiDraft] = useState("");
-  const [aiMessages, setAiMessages] = useState<any[]>([]);
-  const [aiConversationId, setAiConversationId] = useState<string | null>(null);
-  const [aiBusy, setAiBusy] = useState(false);
-  const [aiReports, setAiReports] = useState<any[]>([]);
-  const [aiReportsLoading, setAiReportsLoading] = useState(false);
-  const [aiPendingConfirmation, setAiPendingConfirmation] = useState<any>(null);
   // ===== States للاشعارات =====
   const [notifSearch, setNotifSearch] = useState("");
   const [notifDateFrom, setNotifDateFrom] = useState(""); // فلتر تاريخ القرار من
@@ -2195,6 +2296,10 @@ const VacationManagementSystem = () => {
     let cancelled = false;
     const loadSeasonalLoginEvents = async () => {
       try {
+        try {
+          const { data: imageRows, error: imageError }: any = await supabase.from("seasonal_login_event_images").select("*").order("sort_order", { ascending:true });
+          if (!cancelled && !imageError && Array.isArray(imageRows)) setSeasonalLoginImages(imageRows);
+        } catch {}
         const { data, error }: any = await supabase.from("seasonal_login_events").select("*").order("priority", { ascending:false });
         if (cancelled || error || !Array.isArray(data) || data.length === 0) return;
         const remoteById = new Map(data.map((event: any) => [String(event.id), event]));
@@ -2803,12 +2908,30 @@ const VacationManagementSystem = () => {
       const today = new Date();
       const monthNames = ['يناير','فبراير','مارس','إبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
       const currentMonthName = monthNames[today.getMonth()];
-      const firstDayOfMonth = new Date(today.getFullYear(), today.getMonth(), 1).toISOString().split("T")[0];
+      const firstDayOfMonth = monthStartKey(today);
+
+      // لو دالة السيرفر (03_monthly_accrual_cron) متثبتة: السيرفر هو اللي بيضيف الرصيد الشهري (تلقائيًا أول الشهر 00:05 بتوقيت القاهرة)،
+      // والتطبيق بس بيطلب منه يلحق أي إضافة فاتت (نفس الدالة، آمنة من التكرار). لو الدالة مش موجودة بنكمل بالمنطق القديم تحت.
+      try {
+        const { data: serverResult, error: serverError }: any = await rawSupabase.rpc("app_apply_monthly_accrual", { p_token: getToken() });
+        const missingFn = !!serverError && (serverError.code === "PGRST202" || serverError.code === "42883" || /could not find the function|does not exist/i.test(String(serverError.message || "")));
+        if (!serverError) { if (Number(serverResult) > 0) void fetchData(); return; }
+        if (!missingFn) { console.warn("تعذر تشغيل الرصيد الشهري من السيرفر:", serverError.message); return; }
+      } catch { /* نكمل بالمنطق القديم */ }
+
+      // الموظف الجديد (last_balance_update فاضي) ما ياخدش رصيد الشهر اللي اتسجل فيه؛ أول إضافة بتبقى في أول يوم من الشهر الجاي.
+      const accrualBaseline = (emp: any): string => {
+        const last = normalizeAccrualKey(emp.last_balance_update);
+        if (last) return last;
+        return emp.created_at ? monthStartKey(new Date(emp.created_at)) : firstDayOfMonth;
+      };
+      const needsBaseline = employees.filter(emp => !emp.last_balance_update && accrualBaseline(emp) >= firstDayOfMonth);
+      await Promise.all(needsBaseline.map(emp => Promise.resolve(supabase.from("employees").update({ last_balance_update: firstDayOfMonth }).eq("id", emp.id))));
 
       // فلتر الموظفين المحتاجين تحديث فقط
       const toUpdate = employees.filter(emp =>
         emp.monthly_balance > 0 &&
-        (!emp.last_balance_update || emp.last_balance_update < firstDayOfMonth)
+        accrualBaseline(emp) < firstDayOfMonth
       );
 
       if (toUpdate.length === 0) return; // مفيش حاجة تتعمل
@@ -3207,6 +3330,7 @@ const VacationManagementSystem = () => {
             email: row.email || null,
             balance: row.balance ?? 21,
             monthly_balance: row.monthly_balance ?? 0,
+            last_balance_update: monthStartKey(),
             hire_date: row.hire_date || null,
             return_date: row.return_date || null,
             department_id: row.department_id || null,
@@ -3319,6 +3443,7 @@ const VacationManagementSystem = () => {
       email: newEmp.email.trim() || null,
       balance: newEmp.balance || 0,
       monthly_balance: newEmp.monthly_balance || 0,
+      last_balance_update: monthStartKey(),
       department_id: newEmp.department_id || null,
       branch_id: newEmp.branch_id || null,
       work_time_category_id: newEmp.work_time_category_id || null,
@@ -3837,6 +3962,117 @@ const VacationManagementSystem = () => {
     setLatenessData(null);
     await fetchData();
     showSuccess(`✅ تم تصنيف أيام التأخير كـ"${chosenType?.name || ""}" (${days} يوم، من ${formatDate(originalBack)} إلى ${formatDate(actualReturn)}) وتسجيل العودة في نفس الخطوة\nالرصيد الجديد: ${newBalance} يوم — حالة الموظف: عمل`);
+  };
+
+  // ========== تعديل سجل عودة بعد تسجيله ==========
+  // بيسمح للي عنده صلاحية "تعديل الطلبات" يصحح تاريخ العودة الفعلي، وتصنيف/نوع أيام التأخير، بعد ما العودة اتسجلت.
+  // الرصيد بيتظبط بالفرق بس (مش بيتخصم من الأول)، وبيتسجل في balance_updates وفي سجل العمليات (audit).
+  const plannedBackOf = (r: any) => getCalculatedDates(normalizeDateKey(r.start_date), Number(r.days || 0)).back;
+  const findReturnEditLinks = (req: any) => {
+    const sameEmp = (x: any) => String(x.employee_id) === String(req.employee_id) && String(x.id) !== String(req.id) && x.status === "approved" && x.actual_return_date;
+    const myBack = plannedBackOf(req);
+    const next = requests.find((x: any) => sameEmp(x) && normalizeDateKey(x.start_date) === myBack && normalizeDateKey(req.actual_return_date) === myBack && Number(req.lateness_days || 0) === 0) || null;
+    const prev = requests.find((x: any) => sameEmp(x) && plannedBackOf(x) === normalizeDateKey(req.start_date) && normalizeDateKey(x.actual_return_date) === plannedBackOf(x)) || null;
+    return { next, prev };
+  };
+  const openEditReturnModal = (req: any) => {
+    if (!requirePermission("requests", "can_edit")) return;
+    const { next, prev } = findReturnEditLinks(req);
+    const looksClassified = (x: any) => String(x?.notes || "").startsWith("تصنيف أيام تأخير");
+    const mode = prev && looksClassified(req) ? "ext_self" : (next && looksClassified(next) ? "ext_next" : "plain");
+    setEditReturnData({ req, next, prev });
+    setEditReturnForm({ actual_return_date: normalizeDateKey(req.actual_return_date), vacation_type_id: "", mode, reason: "" });
+  };
+  const handleSaveReturnEdit = async () => {
+    if (!editReturnData || editReturnSaving) return;
+    if (!requirePermission("requests", "can_edit")) return;
+    const req = editReturnData.req;
+    const emp = employees.find(e => String(e.id) === String(req.employee_id));
+    if (!emp) return alert("الموظف غير موجود");
+    const newActual = normalizeDateKey(editReturnForm.actual_return_date);
+    const oldActual = normalizeDateKey(req.actual_return_date);
+    if (!newActual) return alert("حدد تاريخ العودة الفعلي");
+    const mode = editReturnForm.mode;
+    const target = mode === "ext_next" ? editReturnData.next : mode === "ext_self" ? req : null;
+    const typeChosen = editReturnForm.vacation_type_id ? vacationTypes.find((vt: any) => String(vt.id) === String(editReturnForm.vacation_type_id)) : null;
+    const diffDays = (a: string, b: string) => Math.round((new Date(a + "T00:00:00Z").getTime() - new Date(b + "T00:00:00Z").getTime()) / 86400000);
+    const dayLabel = (d: any) => (d ? formatDate(d) : "-");
+    const reasonText = String(editReturnForm.reason || "").trim();
+    const noteBase = EDIT_NOTE_PREFIX + " " + (currentUser?.name || "الإدارة") + ": تعديل سجل العودة";
+    const prevNote = String(req.admin_notes || "").trim();
+    const keepOld = prevNote && !prevNote.startsWith(EDIT_NOTE_PREFIX) ? " | ملاحظة الإدارة السابقة: " + prevNote : "";
+    setEditReturnSaving(true);
+    try {
+      let balanceDelta = 0;
+      let before: any = {};
+      let after: any = {};
+      if (target) {
+        // ===== أيام التأخير المصنفة (طلب مستقل): تعديل عدد أيامها ونوعها يتبع تاريخ العودة الفعلي =====
+        const tStart = normalizeDateKey(target.start_date);
+        const newDays = diffDays(newActual, tStart);
+        if (newDays < 0.5) { alert("تاريخ العودة الفعلي لازم يكون بعد تاريخ بداية أيام التأخير (" + dayLabel(tStart) + ")"); return; }
+        const oldType = vacationTypes.find((vt: any) => String(vt.id) === String(target.vacation_type_id));
+        const newTypeId = editReturnForm.vacation_type_id || target.vacation_type_id;
+        const newType = vacationTypes.find((vt: any) => String(vt.id) === String(newTypeId));
+        const oldDeduct = isMissionVacationType(oldType) ? 0 : Number(target.days || 0);
+        const newDeduct = isMissionVacationType(newType) ? 0 : newDays;
+        balanceDelta = oldDeduct - newDeduct;
+        const balBefore = Number(emp.balance);
+        const ok = await applyRequestEdit(target, { start_date: tStart, days: newDays, vacation_type_id: newTypeId, reason: "تعديل سجل العودة" + (reasonText ? " - " + reasonText : "") });
+        if (!ok) return;
+        const { error: closeErr } = await supabase.from("vacation_requests").update({ actual_return_date: newActual }).eq("id", target.id);
+        if (closeErr) { alert("تعذر تحديث تاريخ العودة: " + closeErr.message); return; }
+        before = { request_id: target.id, actual_return_date: oldActual, days: Number(target.days || 0), vacation_type: oldType?.name || null, balance: balBefore };
+        after = { request_id: target.id, actual_return_date: newActual, days: newDays, vacation_type: newType?.name || null, balance: balBefore + balanceDelta };
+      } else {
+        // ===== العودة العادية: تأخير بخصم مباشر من الرصيد، أو تصنيفه بنوع =====
+        const planned = plannedBackOf(req);
+        const oldLate = Number(req.lateness_days || 0);
+        const newLate = newActual > planned ? diffDays(newActual, planned) : 0;
+        if (newActual < normalizeDateKey(req.start_date)) { alert("تاريخ العودة قبل بداية الإجازة"); return; }
+        before = { request_id: req.id, actual_return_date: oldActual, lateness_days: oldLate, balance: Number(emp.balance) };
+        if (typeChosen && newLate > 0) {
+          const deduct = isMissionVacationType(typeChosen) ? 0 : newLate;
+          balanceDelta = oldLate - deduct;
+          const { error: e1 } = await supabase.from("vacation_requests").update({ actual_return_date: planned, lateness_days: 0, admin_notes: noteBase + ": أيام التأخير (" + newLate + ") اتصنفت كـ" + typeChosen.name + (reasonText ? " - السبب: " + reasonText : "") + keepOld }).eq("id", req.id);
+          if (e1) { alert("تعذر تعديل الطلب: " + e1.message); return; }
+          const { data: newReq, error: e2 } = await supabase.from("vacation_requests").insert([{
+            employee_id: emp.id, employee_name: emp.name, start_date: planned, effective_start_date: planned, days: newLate,
+            vacation_type_id: typeChosen.id, notes: "تصنيف أيام تأخير العودة (تعديل لاحق): " + newLate + " يوم", status: "approved",
+            owner_approved_by: currentUser?.name, owner_approved_at: new Date().toISOString(), actual_return_date: newActual, lateness_days: 0,
+          }]).select().maybeSingle();
+          if (e2) {
+            await supabase.from("vacation_requests").update({ actual_return_date: req.actual_return_date, lateness_days: oldLate, admin_notes: req.admin_notes || null }).eq("id", req.id);
+            alert("تعذر إنشاء طلب أيام التأخير، ولم يتم أي تعديل: " + e2.message); return;
+          }
+          after = { request_id: req.id, actual_return_date: planned, lateness_days: 0, classified_as: typeChosen.name, classified_days: newLate, new_request_id: newReq?.id, final_return_date: newActual, balance: Number(emp.balance) + balanceDelta };
+        } else {
+          balanceDelta = oldLate - newLate;
+          const { error: e1 } = await supabase.from("vacation_requests").update({ actual_return_date: newActual, lateness_days: newLate, admin_notes: noteBase + ": تاريخ العودة من " + dayLabel(oldActual) + " إلى " + dayLabel(newActual) + "، أيام التأخير من " + oldLate + " إلى " + newLate + (reasonText ? " - السبب: " + reasonText : "") + keepOld }).eq("id", req.id);
+          if (e1) { alert("تعذر تعديل الطلب: " + e1.message); return; }
+          after = { request_id: req.id, actual_return_date: newActual, lateness_days: newLate, balance: Number(emp.balance) + balanceDelta };
+        }
+      }
+      // بيانات الموظف: الرصيد بالفرق، وتاريخ العودة لو الموظف راجع وتاريخه هو نفس العودة القديمة
+      const empPayload: any = {};
+      const startBal = Number(emp.balance);
+      if (target) { /* الرصيد اتعدل جوه applyRequestEdit */ } else if (balanceDelta !== 0) empPayload.balance = startBal + balanceDelta;
+      if (emp.status === "عمل" && normalizeDateKey(emp.return_date) === oldActual && (target ? true : (after.final_return_date || newActual))) empPayload.return_date = after.final_return_date || newActual;
+      if (Object.keys(empPayload).length > 0) {
+        const { error: empErr } = await supabase.from("employees").update(empPayload).eq("id", emp.id);
+        if (empErr) alert("تم تعديل الطلب لكن تعذر تحديث بيانات الموظف: " + empErr.message);
+      }
+      if (balanceDelta !== 0) {
+        await supabase.from("balance_updates").insert([{
+          employee_id: emp.id, amount: balanceDelta, update_date: getLocalISODate(),
+          description: "تعديل سجل العودة: " + (balanceDelta > 0 ? "إرجاع " : "خصم ") + Math.abs(balanceDelta) + " يوم - الرصيد: " + startBal + " → " + (startBal + balanceDelta),
+        }]);
+      }
+      await logAction("edit_return", "vacation_requests", req.id, before, { ...after, reason: reasonText || null, edited_by: currentUser?.name });
+      setEditReturnData(null);
+      await fetchData();
+      showSuccess("✅ تم تعديل سجل العودة" + (balanceDelta !== 0 ? "\nتعديل الرصيد: " + (balanceDelta > 0 ? "+" : "") + balanceDelta + " يوم → " + (startBal + balanceDelta) + " يوم" : "\nالرصيد لم يتغير"));
+    } finally { setEditReturnSaving(false); }
   };
 
   // ========== EMPLOYEE PORTAL ==========
@@ -4672,24 +4908,44 @@ const VacationManagementSystem = () => {
   };
 
   // ==================== VERSIONED SUPABASE BACKUP ====================
-  const buildRawBackupSnapshot = (extra: { balanceUpdates?: any[]; vacationSignatures?: any[] } = {}) => ({
-    employees,
-    requests,
-    vacationTypes,
-    departments,
-    branches,
-    publicHolidays,
-    attendanceRecords: attendanceRows.map((row: any) => {
-      const { employees: _employees, employee: _employee, ...attendance } = row || {};
-      return attendance;
-    }),
-    seasonalLoginEvents,
-    seasonalLoginImages,
-    workTimeCategories,
-    balanceUpdates: extra.balanceUpdates || [],
-    vacationSignatures: extra.vacationSignatures || [],
-    createdAt: new Date().toISOString(),
-  });
+  const BACKUP_TABLES = ["employees", "vacation_requests", "vacation_types", "departments", "branches", "public_holidays", "attendance_records", "seasonal_login_events", "seasonal_login_event_images", "work_time_categories", "balance_updates", "vacation_signatures", "employee_substitutes", "leave_plan_settings"];
+
+  // بيجمع نسخة كاملة: البيانات المحمّلة في الشاشة + جداول بتتجاب كاملة وقت الحفظ (الحضور بدون حد الـ500، البدائل، إعدادات خطة الإجازات...)
+  const captureBackupSnapshot = async () => {
+    const [balanceUpdatesRes, vacationSignaturesRes, attendanceRes, substitutesRes, planSettingsRes] = await Promise.all([
+      supabase.from("balance_updates").select("*"),
+      supabase.from("vacation_signatures").select("*"),
+      supabase.from("attendance_records").select("*"),
+      supabase.from("employee_substitutes").select("*"),
+      supabase.from("leave_plan_settings").select("*"),
+    ]);
+    const failedTables = [
+      ["balance_updates", balanceUpdatesRes], ["vacation_signatures", vacationSignaturesRes], ["attendance_records", attendanceRes],
+      ["employee_substitutes", substitutesRes], ["leave_plan_settings", planSettingsRes],
+    ].filter(([, res]: any) => res?.error).map(([name]: any) => name);
+    if (failedTables.length) throw new Error("تعذر قراءة: " + failedTables.join("، ") + " (لم يتم حفظ نسخة ناقصة)");
+    const attendanceSource = Array.isArray(attendanceRes.data) ? attendanceRes.data : attendanceRows;
+    return {
+      employees,
+      requests,
+      vacationTypes,
+      departments,
+      branches,
+      publicHolidays,
+      attendanceRecords: attendanceSource.map((row: any) => {
+        const { employees: _employees, employee: _employee, ...attendance } = row || {};
+        return attendance;
+      }),
+      seasonalLoginEvents,
+      seasonalLoginImages,
+      workTimeCategories,
+      balanceUpdates: balanceUpdatesRes.data || [],
+      vacationSignatures: vacationSignaturesRes.data || [],
+      employeeSubstitutes: substitutesRes.data || [],
+      leavePlanSettings: planSettingsRes.data || [],
+      createdAt: new Date().toISOString(),
+    };
+  };
 
   const loadBackupVersions = async () => {
     const { data, error } = await supabase.from("backup_versions").select("id, label, tables_included, created_at, snapshot").order("created_at", { ascending:false }).limit(12);
@@ -4698,61 +4954,70 @@ const VacationManagementSystem = () => {
     setShowBackupVersions(true);
   };
 
+  const insertBackupVersion = async (label: string) => {
+    const snapshot = await captureBackupSnapshot();
+    const { error } = await supabase.from("backup_versions").insert([{
+      created_by: currentUser.id,
+      label,
+      snapshot,
+      // ⚠️ مقصود استبعاد جداول المستخدمين والصلاحيات (users, user_permissions, department_managers,
+      // notification_preferences, notification_integrations) لأنها بيانات دخول/حسابات حساسة. سجل العمليات (audit_log) برضه مش بيدخل النسخة.
+      tables_included: BACKUP_TABLES,
+    }]);
+    if (error) throw error;
+    return snapshot;
+  };
+
   const saveVersionedBackup = async () => {
     if (!currentUser) return;
     setBackupLoading(true);
-    // بيانات تشغيلية إضافية غير محمّلة في الذاكرة (مش بيانات مستخدمين/دخول) — نجيبها وقت الحفظ فقط.
-    const [balanceUpdatesRes, vacationSignaturesRes] = await Promise.all([
-      supabase.from("balance_updates").select("*"),
-      supabase.from("vacation_signatures").select("*"),
-    ]);
-    const snapshot = buildRawBackupSnapshot({
-      balanceUpdates: balanceUpdatesRes.data || [],
-      vacationSignatures: vacationSignaturesRes.data || [],
-    });
-    const { error } = await supabase.from("backup_versions").insert([{
-      created_by: currentUser.id,
-      label: `نسخة يدوية — ${new Date().toLocaleString("ar-EG")}`,
-      snapshot,
-      // ⚠️ مقصود استبعاد جداول المستخدمين والصلاحيات (users, user_permissions, department_managers,
-      // notification_preferences, notification_integrations) لأنها بيانات دخول/حسابات حساسة.
-      tables_included: ["employees", "vacation_requests", "vacation_types", "departments", "branches", "public_holidays", "attendance_records", "seasonal_login_events", "seasonal_login_event_images", "work_time_categories", "balance_updates", "vacation_signatures"],
-    }]);
+    try {
+      await insertBackupVersion(`نسخة يدوية — ${new Date().toLocaleString("ar-EG")}`);
+      setLastBackup(new Date().toLocaleString("ar-EG"));
+      showSuccess("تم حفظ نسخة شاملة قابلة للاسترجاع داخل Supabase ✅\n(بيانات النظام والتشغيل فقط، بدون حسابات المستخدمين وصلاحياتهم وسجل العمليات)");
+    } catch (error: any) {
+      alert("تعذر حفظ النسخة داخل Supabase: " + (error?.message || "خطأ غير معروف"));
+    }
     setBackupLoading(false);
-    if (error) return alert("تعذر حفظ النسخة داخل Supabase: " + error.message);
-    setLastBackup(new Date().toLocaleString("ar-EG"));
-    showSuccess("تم حفظ نسخة شاملة قابلة للاسترجاع داخل Supabase ✅\n(بيانات النظام والتشغيل فقط، بدون حسابات المستخدمين وصلاحياتهم)");
   };
 
   const restoreBackupVersion = async (version: any) => {
     if (!version?.snapshot) return;
-    if (!window.confirm("سيتم استرجاع البيانات الأساسية من هذه النسخة. يفضل أخذ نسخة حالية أولًا. هل تريد المتابعة؟")) return;
+    if (!window.confirm("سيتم استرجاع البيانات من هذه النسخة (بيرجّع الصفوف المحذوفة ويكتب فوق المعدّلة، ولا يحذف أي صفوف اتضافت بعد النسخة).\nقبل الاسترجاع هيتحفظ تلقائيًا نسخة من الوضع الحالي. هل تريد المتابعة؟")) return;
     setBackupLoading(true);
     try {
+      // نسخة أمان من الوضع الحالي قبل أي كتابة؛ لو فشلت نوقف الاسترجاع
+      try { await insertBackupVersion(`نسخة تلقائية قبل الاسترجاع — ${new Date().toLocaleString("ar-EG")}`); }
+      catch (safetyError: any) { alert("تعذر حفظ نسخة الأمان، تم إيقاف الاسترجاع: " + (safetyError?.message || "")); setBackupLoading(false); return; }
       const snapshot = version.snapshot;
       const attendanceColumns = ["id", "employee_id", "attendance_date", "status", "check_in", "check_out", "notes", "created_by", "created_at", "updated_at"];
       const cleanAttendanceRecords = Array.isArray(snapshot.attendanceRecords)
         ? snapshot.attendanceRecords.map((row: any) => attendanceColumns.reduce((clean: any, column: string) => { if (row && row[column] !== undefined) clean[column] = row[column]; return clean; }, {}))
         : [];
-      const operations: Array<Promise<any>> = [];
-      const queueRestore = (query: any) => { operations.push(Promise.resolve(query)); };
-      if (Array.isArray(snapshot.departments) && snapshot.departments.length) queueRestore(supabase.from("departments").upsert(snapshot.departments));
-      if (Array.isArray(snapshot.branches) && snapshot.branches.length) queueRestore(supabase.from("branches").upsert(snapshot.branches));
-      if (Array.isArray(snapshot.vacationTypes) && snapshot.vacationTypes.length) queueRestore(supabase.from("vacation_types").upsert(snapshot.vacationTypes));
-      if (Array.isArray(snapshot.employees) && snapshot.employees.length) queueRestore(supabase.from("employees").upsert(snapshot.employees));
-      if (Array.isArray(snapshot.requests) && snapshot.requests.length) queueRestore(supabase.from("vacation_requests").upsert(snapshot.requests));
-      if (Array.isArray(snapshot.publicHolidays) && snapshot.publicHolidays.length) queueRestore(supabase.from("public_holidays").upsert(snapshot.publicHolidays));
-      if (cleanAttendanceRecords.length) queueRestore(supabase.from("attendance_records").upsert(cleanAttendanceRecords));
-      if (Array.isArray(snapshot.seasonalLoginEvents) && snapshot.seasonalLoginEvents.length) queueRestore(supabase.from("seasonal_login_events").upsert(snapshot.seasonalLoginEvents));
-      if (Array.isArray(snapshot.seasonalLoginImages) && snapshot.seasonalLoginImages.length) queueRestore(supabase.from("seasonal_login_event_images").upsert(snapshot.seasonalLoginImages));
-      if (Array.isArray(snapshot.workTimeCategories) && snapshot.workTimeCategories.length) queueRestore(supabase.from("work_time_categories").upsert(snapshot.workTimeCategories));
-      if (Array.isArray(snapshot.balanceUpdates) && snapshot.balanceUpdates.length) queueRestore(supabase.from("balance_updates").upsert(snapshot.balanceUpdates));
-      if (Array.isArray(snapshot.vacationSignatures) && snapshot.vacationSignatures.length) queueRestore(supabase.from("vacation_signatures").upsert(snapshot.vacationSignatures));
-      const results = await Promise.all(operations);
-      const failed = results.find(result => result?.error);
-      if (failed?.error) throw failed.error;
+      const failures: string[] = [];
+      const restoreTable = async (table: string, rows: any, options?: any) => {
+        if (!Array.isArray(rows) || rows.length === 0) return;
+        const result: any = options ? await supabase.from(table).upsert(rows, options) : await supabase.from(table).upsert(rows);
+        if (result?.error) failures.push(table + ": " + result.error.message);
+      };
+      // ترتيب الاعتماديات: الأساسيات -> الموظفين -> الطلبات -> باقي الجداول المرتبطة
+      await restoreTable("branches", snapshot.branches);
+      await restoreTable("departments", snapshot.departments);
+      await restoreTable("vacation_types", snapshot.vacationTypes);
+      await restoreTable("work_time_categories", snapshot.workTimeCategories);
+      await restoreTable("public_holidays", snapshot.publicHolidays);
+      await restoreTable("seasonal_login_events", snapshot.seasonalLoginEvents);
+      await restoreTable("employees", snapshot.employees);
+      await restoreTable("vacation_requests", snapshot.requests);
+      await restoreTable("seasonal_login_event_images", snapshot.seasonalLoginImages);
+      await restoreTable("attendance_records", cleanAttendanceRecords);
+      await restoreTable("balance_updates", snapshot.balanceUpdates);
+      await restoreTable("vacation_signatures", snapshot.vacationSignatures);
+      await restoreTable("employee_substitutes", snapshot.employeeSubstitutes);
+      await restoreTable("leave_plan_settings", snapshot.leavePlanSettings, { onConflict: "key" });
       await fetchData();
-      showSuccess("تم استرجاع النسخة بنجاح ✅");
+      if (failures.length) alert("اكتمل الاسترجاع مع أخطاء في بعض الجداول:\n" + failures.join("\n") + "\n(الجداول الأخرى اتسترجعت، ونسخة الأمان محفوظة)");
+      else showSuccess("تم استرجاع النسخة بنجاح ✅\n(اتحفظت نسخة أمان من الوضع السابق)");
     } catch (error: any) {
       alert("فشل الاسترجاع: " + (error?.message || "تحقق من بنية الجداول"));
     }
@@ -4932,44 +5197,6 @@ const VacationManagementSystem = () => {
     await logAction("update", "notification_preferences", currentUser.id, null, notificationPrefs);
     showSuccess("تم حفظ إعدادات التنبيهات بنجاح");
   };
-  // ==================== المساعد الذكي ====================
-  const askAIAssistant = async (text = aiDraft) => {
-    const message = String(text || "").trim();
-    if (!message || !currentUser?.id || aiBusy) return;
-    setAiBusy(true);
-    setAiMessages(prev => [...prev, { role:"user", content:message }]);
-    setAiDraft("");
-    try {
-      const { data, error } = await supabase.functions.invoke("ai-hr-assistant", {
-        body: { actor_id: String(currentUser.id), message, conversation_id: aiConversationId },
-      });
-      if (error) throw error;
-      if (data?.conversation_id) setAiConversationId(data.conversation_id);
-      if (data?.confirmation_required && data?.action) setAiPendingConfirmation({ message, action:data.action });
-      const suffix = data?.confirmation_required ? "\\n\\nهذه العملية حساسة وتحتاج تأكيدًا صريحًا قبل التنفيذ." : "";
-      const resultText = data?.result && Array.isArray(data.result)
-        ? `\\n\\nالنتائج: ${data.result.slice(0, 20).map((row:any) => row.name || row.employee_id || row.id).join("، ")}`
-        : "";
-      setAiMessages(prev => [...prev, { role:"assistant", content:String(data?.reply || "تمت معالجة طلبك.") + suffix + resultText, metadata:data }]);
-    } catch (error:any) {
-      setAiMessages(prev => [...prev, { role:"assistant", content:`تعذر تشغيل المساعد الآن: ${error?.message || "تحقق من نشر وظيفة Supabase وضبط الأسرار."}` }]);
-    } finally { setAiBusy(false); }
-  };
-  const loadAIDailyReports = async () => {
-    if (!currentUser?.id) return;
-    setAiReportsLoading(true);
-    try {
-      const { data, error } = await supabase.functions.invoke("ai-hr-assistant", { body:{ actor_id:String(currentUser.id), action:"list_reports" } });
-      if (error) throw error;
-      setAiReports(Array.isArray(data?.reports) ? data.reports : []);
-    } catch (error:any) {
-      console.warn("تعذر تحميل تقارير المساعد", error?.message || error);
-    } finally { setAiReportsLoading(false); }
-  };
-  useEffect(() => {
-    if (currentView === "admin" && currentUser && showAIAssistant) void loadAIDailyReports();
-  }, [showAIAssistant, currentView, currentUser?.id]);
-
   const deleteBranch = async (branch: any) => {
     if (!window.confirm(`حذف الفرع "${branch.name}"؟ سيتم فك ارتباط الموظفين والأقسام به.`)) return;
     await supabase.from("employees").update({ branch_id:null }).eq("branch_id", branch.id);
@@ -5044,7 +5271,7 @@ const VacationManagementSystem = () => {
       background_url: event.background_url, accent: event.accent || "#6366f1", enabled: event.enabled !== false,
       priority: Number(event.priority || 0), annual: event.annual === true,
     })), { onConflict:"id" });
-    if (error && !/relation.*does not exist|seasonal_login_events/i.test(error.message || "")) alert("تعذر حفظ إعداد المناسبة: " + error.message);
+    if (error && !/relation .* does not exist|could not find the table/i.test(error.message || "")) alert("تعذر حفظ إعداد المناسبة: " + error.message);
     else await logAction("update", "seasonal_login_events", "settings", null, nextEvents);
   };
   const updateSeasonalLoginEvent = async (eventId: string, patch: any) => {
@@ -5146,7 +5373,7 @@ const VacationManagementSystem = () => {
       <div dir="rtl" style={{
         minHeight: "100vh",
         background: currentView === "login" ? (activeSeasonalBackgroundUrl
-          ? `linear-gradient(135deg, rgba(8,15,42,0.68), rgba(15,23,42,0.78)), url(${activeSeasonalBackgroundUrl}) center / cover no-repeat`
+          ? `linear-gradient(135deg, rgba(8,15,42,0.68), rgba(15,23,42,0.78)), url("${String(activeSeasonalBackgroundUrl).replace(/"/g, "%22")}") center / cover no-repeat`
           : "linear-gradient(135deg, #0f0c29, #302b63, #24243e)") : "#f0f2f5",
         display: "flex",
         flexDirection: "column",
@@ -5157,6 +5384,7 @@ const VacationManagementSystem = () => {
         overflow: "hidden",
         fontFamily: "Cairo, sans-serif",
       }}>
+        <button onClick={() => setDarkMode(v => !v)} title={darkMode ? "الوضع النهاري" : "الوضع الليلي"} style={{ position:"absolute", top:"18px", left:"22px", zIndex:10, width:"40px", height:"40px", borderRadius:"50%", border:"1px solid rgba(255,255,255,0.25)", background:"rgba(15,23,42,0.52)", color:"#fcd34d", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer" }}>{darkMode ? <Sun size={18}/> : <Moon size={18}/>}</button>
         {activeSeasonalLoginEvent && <div style={{ position:"absolute", top:"18px", right:"22px", zIndex:10, padding:"8px 14px", borderRadius:"999px", background:"rgba(15,23,42,0.52)", border:`1px solid ${activeSeasonalLoginEvent.accent || "#fbbf24"}`, color:"white", fontSize:"12px", fontWeight:"800", backdropFilter:"blur(10px)" }}>✦ أجواء {activeSeasonalLoginEvent.name}</div>}
 
         {/* خلفية دوائر متحركة */}
@@ -5338,7 +5566,7 @@ const VacationManagementSystem = () => {
   // ==================== ADMIN VIEW ====================
   if (currentView === "admin") {
     return (
-          <div className="min-h-screen flex" dir="rtl" style={{ backgroundImage:activeSeasonalBackgroundUrl ? `linear-gradient(rgba(248,250,252,0.76),rgba(248,250,252,0.84)), url(${activeSeasonalBackgroundUrl})` : "linear-gradient(135deg,#f8fafc,#eef2ff)", backgroundSize:"cover", backgroundAttachment:"fixed" }}>
+          <div className="min-h-screen flex" data-vms-shell="1" dir="rtl" style={{ backgroundImage:activeSeasonalBackgroundUrl ? `radial-gradient(rgba(79,70,229,0.10) 1px, transparent 1px), linear-gradient(rgba(238,242,255,0.50),rgba(238,242,255,0.62)), url("${String(activeSeasonalBackgroundUrl).replace(/"/g, "%22")}")` : "radial-gradient(rgba(79,70,229,0.13) 1.2px, transparent 1.4px), radial-gradient(circle at 100% 0%, rgba(99,102,241,0.22), transparent 42%), radial-gradient(circle at 0% 100%, rgba(139,92,246,0.18), transparent 42%), linear-gradient(135deg,#e8edff,#dfe6ff 55%,#ebe5ff)", backgroundSize: activeSeasonalBackgroundUrl ? "26px 26px, cover, cover" : "26px 26px, auto, auto, auto", backgroundAttachment:"fixed" }}>
 
         {/* Overlay للموبايل */}
         {sidebarOpen && (
@@ -5359,7 +5587,7 @@ const VacationManagementSystem = () => {
         </button>
 
         {/* Sidebar - ضيق واحترافي */}
-        <aside style={{
+        <aside data-vms-keep="1" style={{
           width: sidebarOpen ? "220px" : "0",
           minWidth: sidebarOpen ? "220px" : "0",
           background:"#0f172a",
@@ -5446,6 +5674,14 @@ const VacationManagementSystem = () => {
 
           {/* PWA + خروج */}
           <div style={{ padding:"10px", borderTop:"1px solid rgba(255, 255, 255, 0.07)", display:"flex", flexDirection:"column", gap:"6px" }}>
+            <button onClick={() => setDarkMode(v => !v)} title={darkMode ? "الوضع النهاري" : "الوضع الليلي"} style={{
+              width:"100%", display:"flex", alignItems:"center", gap:"10px",
+              padding:"10px 12px", borderRadius:"10px", border:"1px solid rgba(251,191,36,0.3)",
+              background:"rgba(251,191,36,0.1)", color:"#fcd34d", cursor:"pointer",
+              fontWeight:"700", fontSize:"13px",
+            }}>
+              {darkMode ? <Sun size={17}/> : <Moon size={17}/>}<span>{darkMode ? "الوضع النهاري" : "الوضع الليلي"}</span>
+            </button>
             {/* زر تثبيت التطبيق */}
             <button onClick={() => setShowPWAGuide(true)} style={{
               width:"100%", display:"flex", alignItems:"center", gap:"10px",
@@ -7572,6 +7808,12 @@ const VacationManagementSystem = () => {
                       {seasonalLoginEvents.map((event: any) => {
                         const eventImages = seasonalLoginImages.filter(image => String(image.event_id) === String(event.id)).sort((a,b) => Number(a.sort_order || 0) - Number(b.sort_order || 0));
                         return <div key={event.id} style={{ border:"1px solid #dbe4f0", borderRadius:"16px", padding:"16px", background:event.enabled === false ? "#f8fafc" : "#fff" }}>
+                          {(() => {
+                            const isLive = !!getSeasonalLoginEvent([event], currentTime);
+                            const label = event.enabled === false ? "موقوفة" : isLive ? (eventImages.length === 0 && !event.background_url ? "نشطة الآن، لكن لا توجد صورة لها" : "نشطة الآن") : (event.annual ? "خارج موسمها السنوي" : (String(event.end_date || "") < `${currentTime.getFullYear()}-${String(currentTime.getMonth()+1).padStart(2,"0")}-${String(currentTime.getDate()).padStart(2,"0")}` ? "انتهت" : "لم تبدأ بعد"));
+                            const tone = isLive ? (label === "نشطة الآن" ? ["#dcfce7","#166534"] : ["#fef3c7","#92400e"]) : ["#f1f5f9","#475569"];
+                            return <div style={{ display:"inline-block", marginBottom:"10px", padding:"3px 10px", borderRadius:"999px", background:tone[0], color:tone[1], fontSize:"11px", fontWeight:"800" }}>{label}</div>;
+                          })()}
                           <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", gap:"10px", flexWrap:"wrap", marginBottom:"12px" }}><div style={{ display:"flex", alignItems:"center", gap:"10px" }}><div style={{ width:"58px", height:"38px", borderRadius:"9px", background:eventImages[0]?.image_url ? `url(${eventImages[0].image_url}) center/cover` : event.background_url ? `url(${event.background_url}) center/cover` : "linear-gradient(135deg,#312e81,#7c3aed)", border:"1px solid #cbd5e1" }} /><strong style={{ color:"#1e293b", fontSize:"15px" }}>{event.name}</strong><span style={{ fontSize:"11px", color:"#64748b" }}>{eventImages.length} صورة</span></div><label style={{ display:"flex", alignItems:"center", gap:"6px", fontSize:"12px", fontWeight:"900", color:event.enabled === false ? "#94a3b8" : "#059669" }}><input type="checkbox" checked={event.enabled !== false} onChange={e => updateSeasonalLoginEvent(event.id, { enabled:e.target.checked })} /> مفعلة</label></div>
                           <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))", gap:"8px" }}><input value={event.name || ""} onChange={e => setSeasonalLoginEvents(items => items.map(item => item.id === event.id ? { ...item, name:e.target.value } : item))} onBlur={e => persistSeasonalEventField(event.id, { name:e.currentTarget.value })} placeholder="اسم المناسبة" style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"9px", fontFamily:"inherit" }} /><input type="date" value={event.start_date || ""} onChange={e => setSeasonalLoginEvents(items => items.map(item => item.id === event.id ? { ...item, start_date:e.target.value } : item))} onBlur={e => persistSeasonalEventField(event.id, { start_date:e.currentTarget.value })} style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"9px" }} /><input type="date" value={event.end_date || ""} onChange={e => setSeasonalLoginEvents(items => items.map(item => item.id === event.id ? { ...item, end_date:e.target.value } : item))} onBlur={e => persistSeasonalEventField(event.id, { end_date:e.currentTarget.value })} style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"9px" }} /><input type="number" value={Number(event.priority || 0)} min="0" onChange={e => setSeasonalLoginEvents(items => items.map(item => item.id === event.id ? { ...item, priority:Number(e.target.value) } : item))} onBlur={e => persistSeasonalEventField(event.id, { priority:Number(e.currentTarget.value || 0) })} placeholder="الأولوية" style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"9px" }} /></div>
                           <div style={{ display:"flex", alignItems:"center", gap:"12px", flexWrap:"wrap", color:"#64748b", fontSize:"11px", marginTop:"9px" }}><label style={{ display:"flex", alignItems:"center", gap:"5px", fontWeight:"800" }}><input type="checkbox" checked={event.annual === true} onChange={e => updateSeasonalLoginEvent(event.id, { annual:e.target.checked })} /> تتكرر سنويًا</label><span>الفترة: {event.start_date || "—"} إلى {event.end_date || "—"}</span><label style={{ display:"flex", alignItems:"center", gap:"6px", color:"#4f46e5", fontWeight:"900", cursor:"pointer" }}><input type="file" accept="image/*" multiple style={{ display:"none" }} onChange={async e => { const files = Array.from(e.target.files || []) as File[]; for (const file of files) await uploadSeasonalLoginImage(event, file); e.currentTarget.value=""; }} /><span style={{ border:"1px solid #a5b4fc", background:"#eef2ff", padding:"7px 10px", borderRadius:"9px" }}>{seasonalImageUploading ? "جاري الرفع..." : "+ رفع صور من الجهاز"}</span></label></div>
@@ -7898,7 +8140,7 @@ const VacationManagementSystem = () => {
                               </td>
                               <td className="p-4 text-center" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                 {req.actual_return_date ? (
-                                  <span className="text-green-600 font-bold">{formatDate(req.actual_return_date)}</span>
+                                  <span className="inline-flex items-center gap-2"><span className="text-green-600 font-bold">{formatDate(req.actual_return_date)}</span>{req.status === "approved" && hasPermission("requests", "can_edit") && <button onClick={() => openEditReturnModal(req)} title="تعديل سجل العودة" className="text-amber-600 hover:bg-amber-50 p-1.5 rounded-lg"><Edit3 size={14} /></button>}</span>
                                 ) : isOnVacation ? (
                                   <button onClick={() => openReturnModal(req)} className="text-blue-600 hover:underline font-bold">تسجيل العودة</button>
                                 ) : "-"}
@@ -8221,6 +8463,7 @@ const VacationManagementSystem = () => {
                       <div style={{ fontWeight:"900", fontSize:"16px", color:"#1e293b" }}>{empInfo.name}</div>
                       <div style={{ fontSize:"12px", color:"#64748b" }}>{empInfo.position || "-"} {empInfo.code ? "· كود: " + empInfo.code : ""}</div>
                       {empInfo.hire_date && <div style={{ fontSize:"11px", color:"#94a3b8" }}>تاريخ التعيين: {formatDate(empInfo.hire_date)}</div>}
+                      {empInfo.return_date && <div style={{ fontSize:"11px", color:"#94a3b8" }}>{empInfo.status === "إجازة" ? "تاريخ العودة المتوقع" : "تاريخ آخر عودة"}: {formatDate(empInfo.return_date)}</div>}
                     </div>
                   </div>
                   <div style={{ display:"grid", gridTemplateColumns:"repeat(3, 1fr)", gap:"8px" }}>
@@ -8503,6 +8746,12 @@ const VacationManagementSystem = () => {
                     <span style={{ fontWeight:"700", color:"#1e293b" }}>{e.hire_date}</span>
                   </div>
                 )}
+                {e.return_date && (
+                  <div style={{ display:"flex", justifyContent:"space-between", fontSize:"13px" }}>
+                    <span style={{ color:"#94a3b8", fontWeight:"600" }}>{e.status === "إجازة" ? "📅 تاريخ العودة المتوقع" : "📅 تاريخ آخر عودة"}</span>
+                    <span style={{ fontWeight:"700", color:"#1e293b" }}>{normalizeDateKey(e.return_date)}</span>
+                  </div>
+                )}
                 <div style={{ display:"flex", justifyContent:"space-between", fontSize:"13px" }}>
                   <span style={{ color:"#94a3b8", fontWeight:"600" }}>💰 الرصيد الشهري</span>
                   <span style={{ fontWeight:"700", color:"#059669" }}>{e.monthly_balance || 0} يوم</span>
@@ -8623,6 +8872,62 @@ const VacationManagementSystem = () => {
             </div>
           </div>
         )}
+
+        {/* تعديل سجل عودة مسجّل */}
+        {editReturnData && (() => {
+          const r = editReturnData.req; const { next, prev } = editReturnData;
+          const planned = plannedBackOf(r);
+          const f = editReturnForm; const na = normalizeDateKey(f.actual_return_date);
+          const oldLate = Number(r.lateness_days || 0);
+          const dd = (a: string, b: string) => Math.round((new Date(a + "T00:00:00Z").getTime() - new Date(b + "T00:00:00Z").getTime()) / 86400000);
+          const tgt = f.mode === "ext_next" ? next : f.mode === "ext_self" ? r : null;
+          const newLate = na && na > planned ? dd(na, planned) : 0;
+          const extDays = tgt && na ? dd(na, normalizeDateKey(tgt.start_date)) : 0;
+          return (
+          <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-md flex items-center justify-center p-6 z-[100]" onClick={() => setEditReturnData(null)}>
+            <div className="bg-white p-8 rounded-[2.5rem] w-full max-w-lg shadow-2xl max-h-[92vh] overflow-y-auto" dir="rtl" onClick={(e) => e.stopPropagation()}>
+              <div className="flex justify-between mb-6"><h3 className="text-xl font-black">✏️ تعديل سجل العودة</h3><button onClick={() => setEditReturnData(null)}><X size={26} /></button></div>
+              <div className="space-y-4">
+                <div className="bg-slate-50 p-5 rounded-xl text-sm space-y-1">
+                  <p className="font-black text-lg mb-1">{r.employee_name}</p>
+                  <p><span className="text-slate-500">الإجازة:</span> <span className="font-bold">{formatDate(r.start_date)} ({r.days} يوم)</span></p>
+                  <p><span className="text-slate-500">العودة المتوقعة:</span> <span className="font-bold text-indigo-600">{formatDate(planned)}</span></p>
+                  <p><span className="text-slate-500">العودة المسجلة:</span> <span className="font-bold text-green-600">{formatDate(r.actual_return_date)}</span>{oldLate > 0 && <span className="text-amber-700 font-bold"> — تأخير {oldLate} يوم (مخصوم من الرصيد)</span>}</p>
+                </div>
+                {(next || prev) && (
+                  <div className="border border-slate-200 rounded-2xl p-3 text-sm space-y-2">
+                    <label className="font-black block">إيه اللي عايز تعدله؟</label>
+                    <label className="flex items-start gap-2"><input type="radio" checked={f.mode === "plain"} onChange={() => setEditReturnForm({ ...f, mode: "plain" })} /><span>هذه الإجازة نفسها (تاريخ العودة وخصم/تصنيف التأخير)</span></label>
+                    {next && <label className="flex items-start gap-2"><input type="radio" checked={f.mode === "ext_next"} onChange={() => setEditReturnForm({ ...f, mode: "ext_next", actual_return_date: normalizeDateKey(next.actual_return_date) })} /><span>أيام التأخير المصنفة بعدها ({next.days} يوم، {vacationTypes.find((vt: any) => String(vt.id) === String(next.vacation_type_id))?.name || "-"}، من {formatDate(next.start_date)} إلى {formatDate(next.actual_return_date)})</span></label>}
+                    {prev && <label className="flex items-start gap-2"><input type="radio" checked={f.mode === "ext_self"} onChange={() => setEditReturnForm({ ...f, mode: "ext_self", actual_return_date: normalizeDateKey(r.actual_return_date) })} /><span>هذا السجل نفسه هو أيام تأخير مصنفة لإجازة سابقة (يتغير عدد أيامه حسب تاريخ العودة)</span></label>}
+                    <p className="text-xs text-slate-500 m-0">لو الإجازتين ماكنوش مرتبطين بتأخير، سيب الاختيار الأول.</p>
+                  </div>
+                )}
+                <div>
+                  <label className="text-sm font-black mb-2 block text-indigo-700">تاريخ العودة الفعلي</label>
+                  <input type="date" className="w-full p-4 border-2 border-indigo-300 rounded-2xl" value={f.actual_return_date} onChange={(e) => setEditReturnForm({ ...f, actual_return_date: e.target.value })} />
+                </div>
+                <div>
+                  <label className="text-sm font-black mb-2 block">{tgt ? "نوع أيام التأخير" : "تصنيف أيام التأخير (اختياري)"}</label>
+                  <select className="w-full p-4 border-2 border-slate-300 rounded-2xl" value={f.vacation_type_id} onChange={(e) => setEditReturnForm({ ...f, vacation_type_id: e.target.value })}>
+                    <option value="">{tgt ? "بدون تغيير النوع" : "خصم مباشر من الرصيد (بدون تصنيف)"}</option>
+                    {vacationTypes.map((vt: any) => <option key={vt.id} value={vt.id}>{vt.name}</option>)}
+                  </select>
+                </div>
+                <div className="rounded-2xl p-3 text-center font-black text-sm bg-amber-50 text-amber-700">
+                  {tgt ? (extDays > 0 ? `أيام التأخير المصنفة بعد التعديل: ${extDays} يوم (كانت ${tgt.days})` : "⚠️ تاريخ العودة لازم يكون بعد بداية أيام التأخير") : (newLate > 0 ? `أيام التأخير بعد التعديل: ${newLate} يوم (كانت ${oldLate})` : "لا يوجد تأخير بعد التعديل" + (oldLate > 0 ? ` (كان ${oldLate} يوم وهيرجع للرصيد)` : ""))}
+                </div>
+                <div>
+                  <label className="text-sm font-black mb-2 block">سبب التعديل (اختياري، بيتسجل في السجل)</label>
+                  <textarea className="w-full p-3 border-2 border-slate-300 rounded-2xl" rows={2} value={f.reason} onChange={(e) => setEditReturnForm({ ...f, reason: e.target.value })} />
+                </div>
+                <p className="text-xs text-slate-500 m-0">الرصيد هيتعدل بالفرق بس، وهيتسجل في سجل الرصيد وسجل العمليات.</p>
+                <button onClick={handleSaveReturnEdit} disabled={editReturnSaving || !na} className="w-full bg-amber-600 text-white p-4 rounded-2xl font-black disabled:opacity-50">{editReturnSaving ? "جارٍ الحفظ..." : "حفظ تعديل العودة"}</button>
+              </div>
+            </div>
+          </div>
+          );
+        })()}
 
         {/* تصنيف أيام التأخير + تسجيل العودة معًا في خطوة واحدة */}
         {showLatenessModal && latenessData && (
@@ -8787,39 +9092,6 @@ const VacationManagementSystem = () => {
             </div>
           </div>
         )}
-        {/* ==================== AI CHATBOT ==================== */}
-        <button
-          onClick={() => setShowAIAssistant(true)}
-          title="فتح المساعد الذكي"
-          style={{ position:"fixed", left:"24px", bottom:"24px", zIndex:80, width:"58px", height:"58px", borderRadius:"50%", border:"2px solid rgba(255,255,255,.75)", background:"linear-gradient(135deg,#7c3aed,#4f46e5)", color:"white", boxShadow:"0 14px 32px rgba(79,70,229,.38)", cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center" }}
-        ><Sparkles size={25} /></button>
-        {showAIAssistant && (
-          <div style={{ position:"fixed", inset:0, zIndex:90, background:"rgba(15,23,42,.42)", backdropFilter:"blur(4px)" }} onClick={() => setShowAIAssistant(false)}>
-            <section dir="rtl" style={{ position:"absolute", left:"24px", bottom:"24px", width:"min(440px,calc(100vw - 32px))", maxHeight:"min(700px,calc(100vh - 48px))", display:"flex", flexDirection:"column", background:"#fff", borderRadius:"24px", overflow:"hidden", boxShadow:"0 28px 80px rgba(15,23,42,.3)", border:"1px solid #e2e8f0" }} onClick={e => e.stopPropagation()}>
-              <header style={{ padding:"18px 20px", color:"white", background:"linear-gradient(135deg,#4f46e5,#7c3aed)", display:"flex", justifyContent:"space-between", alignItems:"center" }}>
-                <div style={{ display:"flex", alignItems:"center", gap:"10px" }}><Sparkles size={21}/><div><strong style={{ display:"block", fontSize:"16px" }}>المساعد الذكي</strong><small style={{ opacity:.8 }}>افهم طلبك ونفذه بأمان</small></div></div>
-                <button onClick={() => setShowAIAssistant(false)} style={{ border:"none", background:"rgba(255,255,255,.16)", color:"white", borderRadius:"10px", padding:"7px", cursor:"pointer" }}><X size={18}/></button>
-              </header>
-              <div style={{ padding:"12px 16px", background:"#f8fafc", borderBottom:"1px solid #e2e8f0", display:"flex", gap:"7px", flexWrap:"wrap" }}>
-                {["مين الغايب النهارده؟","اعرض طلبات الإجازات","اعمل تقرير اليوم"].map(prompt => <button key={prompt} onClick={() => askAIAssistant(prompt)} style={{ border:"1px solid #c7d2fe", background:"#eef2ff", color:"#4338ca", borderRadius:"999px", padding:"7px 10px", fontSize:"11px", fontWeight:"800", cursor:"pointer" }}>{prompt}</button>)}
-                <button onClick={loadAIDailyReports} style={{ border:"1px solid #bbf7d0", background:"#f0fdf4", color:"#047857", borderRadius:"999px", padding:"7px 10px", fontSize:"11px", fontWeight:"800", cursor:"pointer" }}>التقارير اليومية</button>
-              </div>
-              <div style={{ flex:1, overflowY:"auto", padding:"16px", minHeight:"220px", maxHeight:"390px", background:"#f8fafc" }}>
-                {aiMessages.length === 0 && <div style={{ textAlign:"center", color:"#64748b", padding:"36px 12px", fontSize:"13px" }}>اكتب طلبك بطريقتك العادية، مثل: «شوف مين غايب النهارده».</div>}
-                {aiMessages.map((message:any, index:number) => <div key={index} style={{ display:"flex", justifyContent:message.role === "user" ? "flex-start" : "flex-end", marginBottom:"10px" }}><div style={{ maxWidth:"88%", whiteSpace:"pre-wrap", lineHeight:1.7, padding:"10px 13px", borderRadius:"15px", background:message.role === "user" ? "#e0e7ff" : "white", color:"#1e293b", border:message.role === "user" ? "1px solid #c7d2fe" : "1px solid #e2e8f0", fontSize:"13px" }}>{message.content}</div></div>)}
-                                {aiBusy && <div style={{ color:"#64748b", fontSize:"12px", padding:"8px" }}><Loader2 size={15} className="animate-spin" style={{ verticalAlign:"middle", marginLeft:"5px" }}/> المساعد يفكر...</div>}
-                {aiPendingConfirmation && <div style={{ marginTop:"10px", padding:"12px", borderRadius:"14px", background:"#fff7ed", border:"1px solid #fed7aa" }}><div style={{ color:"#9a3412", fontSize:"12px", fontWeight:"800", marginBottom:"8px" }}>هذه العملية تحتاج تأكيدك قبل التنفيذ.</div><div style={{ display:"flex", gap:"8px" }}><button onClick={async () => { const pending = aiPendingConfirmation; setAiPendingConfirmation(null); setAiBusy(true); try { const { data, error } = await supabase.functions.invoke("ai-hr-assistant", { body:{ actor_id:String(currentUser.id), message:pending.message, conversation_id:aiConversationId, confirmed:true } }); if (error) throw error; setAiMessages(prev => [...prev, { role:"assistant", content:String(data?.reply || "تم تنفيذ العملية بعد التأكيد."), metadata:data }]); } catch (error:any) { setAiMessages(prev => [...prev, { role:"assistant", content:`تعذر تنفيذ العملية: ${error?.message || "خطأ غير معروف"}` }]); } finally { setAiBusy(false); } }} style={{ border:"none", background:"#ea580c", color:"white", borderRadius:"10px", padding:"8px 12px", fontWeight:"800", cursor:"pointer" }}>تأكيد التنفيذ</button><button onClick={() => setAiPendingConfirmation(null)} style={{ border:"1px solid #fdba74", background:"white", color:"#9a3412", borderRadius:"10px", padding:"8px 12px", fontWeight:"800", cursor:"pointer" }}>إلغاء</button></div></div>}
-                {aiReports.length > 0 && <div style={{ marginTop:"12px", display:"grid", gap:"8px" }}>
-{aiReports.slice(0,5).map((report:any) => <article key={report.id} style={{ background:"#fff", border:"1px solid #bbf7d0", borderRadius:"14px", padding:"12px" }}><strong style={{ color:"#047857", fontSize:"12px" }}>تقرير {formatDate(report.report_date)}</strong><p style={{ margin:"7px 0 0", whiteSpace:"pre-wrap", fontSize:"12px", lineHeight:1.7, color:"#334155" }}>{report.report_text}</p></article>)}</div>}
-              </div>
-              <div style={{ padding:"12px", borderTop:"1px solid #e2e8f0", background:"white", display:"flex", gap:"8px", alignItems:"flex-end" }}>
-                <textarea value={aiDraft} onChange={e => setAiDraft(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void askAIAssistant(); } }} placeholder="اكتب طلبك بطريقتك..." rows={2} style={{ flex:1, resize:"none", border:"1px solid #cbd5e1", borderRadius:"13px", padding:"10px 12px", fontFamily:"inherit", fontSize:"13px", outline:"none" }} />
-                <button onClick={() => void askAIAssistant()} disabled={aiBusy || !aiDraft.trim()} style={{ width:"44px", height:"44px", border:"none", borderRadius:"13px", background:aiBusy || !aiDraft.trim() ? "#cbd5e1" : "#4f46e5", color:"white", cursor:aiBusy || !aiDraft.trim() ? "not-allowed" : "pointer", display:"flex", alignItems:"center", justifyContent:"center" }}><ArrowUpRight size={19}/></button>
-              </div>
-            </section>
-          </div>
-        )}
-
         {/* Reset PIN Modal */}
         {showResetPinModal && resetPinEmp && (
           <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-md flex items-center justify-center p-6 z-[100]" onClick={() => { setShowResetPinModal(false); setResetPinEmp(null); setResetPinValue(""); }}>
@@ -8938,6 +9210,9 @@ const VacationManagementSystem = () => {
               }} onMouseEnter={(e)=>{e.currentTarget.style.background="rgba(255,255,255,0.2)";}} onMouseLeave={(e)=>{e.currentTarget.style.background="rgba(255,255,255,0.12)";}}>
                 <KeyRound size={16} /> تغيير PIN
               </button>
+              <button onClick={() => setDarkMode(v => !v)} title={darkMode ? "الوضع النهاري" : "الوضع الليلي"} style={{ background:"rgba(255,255,255,0.12)", color:"white", border:"1px solid rgba(255,255,255,0.2)", padding:"11px 14px", borderRadius:"13px", fontWeight:"700", fontSize:"13.5px", cursor:"pointer", display:"flex", alignItems:"center", gap:"8px" }}>
+                {darkMode ? <Sun size={16} /> : <Moon size={16} />} {darkMode ? "نهاري" : "ليلي"}
+              </button>
               <button onClick={() => { secureLogout(); localStorage.removeItem("vms_currentView"); setCurrentView("login"); setCurrentUser(null); setLoginData({ email: "", password: "" }); setEmpCodeInput(""); setEmpPinInput(""); }} style={{
                 background: "linear-gradient(135deg, #ef4444, #dc2626)",
                 color: "white", border: "none", padding: "11px 18px", borderRadius: "13px",
@@ -9031,6 +9306,24 @@ const VacationManagementSystem = () => {
                 <p style={{ fontSize: "11.5px", color: "#94a3b8", marginBottom: "6px", fontWeight: "700" }}>أيام العمل</p>
                 <p style={{ fontSize: "26px", fontWeight: "900", color: "#9333ea" }}>{calculateCurrentPeriodDays(currentUser, requests, vacationTypes)}</p>
                 <p style={{ fontSize: "10px", color: "#94a3b8", marginTop: "2px", fontWeight: "600" }}>منذ العودة</p>
+              </div>
+            )}
+
+            {/* تاريخ العودة (المتوقعة لو في إجازة، وإلا آخر عودة) */}
+            {currentUser.return_date && (
+              <div className="emp-stat-card" style={{
+                padding: "22px 18px",
+                textAlign: "center",
+                background: "white",
+                borderRadius: "20px",
+                boxShadow: "0 12px 30px rgba(30, 41, 59, 0.08)",
+                border: "1px solid #eef0f6",
+              }}>
+                <div style={{ width:"44px", height:"44px", borderRadius:"13px", background:"linear-gradient(135deg, #64748b, #475569)", display:"flex", alignItems:"center", justifyContent:"center", margin:"0 auto 14px" }}>
+                  <CalendarDays size={20} className="text-white" />
+                </div>
+                <p style={{ fontSize: "11.5px", color: "#94a3b8", marginBottom: "6px", fontWeight: "700" }}>{currentUser.status === "إجازة" ? "تاريخ العودة المتوقع" : "تاريخ آخر عودة"}</p>
+                <p style={{ fontSize: "15px", fontWeight: "900", color: "#475569" }}>{formatDate(currentUser.return_date)}</p>
               </div>
             )}
 
