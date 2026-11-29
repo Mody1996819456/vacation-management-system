@@ -1133,7 +1133,8 @@ type LPCfg = { maxDays: number; overlap: "all" | "any" };
 const LP_NEAR = 5; // أقل من أو يساوي 5 أيام على الحد = لون أصفر
 const LP_DEFAULT: LPCfg = { maxDays: 20, overlap: "all" };
 type LPItem = { key: string; employee_id: string; start: string; days: number; back?: string; pending?: boolean };
-const lpAdd = (iso: string, n: number) => { const d = new Date(iso + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+const lpAddCache = new Map<string, string>();
+const lpAdd = (iso: string, n: number) => { const ck = iso + "|" + n; const hit = lpAddCache.get(ck); if (hit) return hit; const d = new Date(iso + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); const out = d.toISOString().slice(0, 10); if (lpAddCache.size > 200000) lpAddCache.clear(); lpAddCache.set(ck, out); return out; };
 const lpDiff = (a: string, b: string) => Math.round((new Date(b + "T00:00:00Z").getTime() - new Date(a + "T00:00:00Z").getTime()) / 86400000);
 const lpBack = (it: { start: string; days: number; back?: string }) => it.back || lpAdd(it.start, Number(it.days) || 0);
 // أيام الغياب = أيام الإجازة فقط (يوم السفر قبل البداية ليس عمل ولا غياب)
@@ -1168,12 +1169,13 @@ type LPWarn = { type: "limit" | "over" | "due" | "overlap" | "nocover"; employee
 const lpCheck = (items: LPItem[], subs: any[], cfg: LPCfg, nameOf: (id: string) => string, emps: any[], today: string): LPWarn[] => {
   const out: LPWarn[] = [];
   const byEmp: Record<string, LPItem[]> = {}; items.forEach(it => { (byEmp[it.employee_id] = byEmp[it.employee_id] || []).push(it); });
-  const empOf = (id: string) => (emps || []).find((e: any) => String(e.id) === id);
+  const empMap: Record<string, any> = {}; (emps || []).forEach((e: any) => { empMap[String(e.id)] = e; });
+  const empOf = (id: string) => empMap[id];
   // 1) حد أيام العمل المتواصلة قبل كل إجازة قادمة
   items.forEach(it => {
     if (it.start < today) return;
     const emp = empOf(it.employee_id); if (!emp) return;
-    const r = lpReturnBefore(emp, items.filter(x => x.employee_id === it.employee_id), it.start, it.key); if (!r) return;
+    const r = lpReturnBefore(emp, byEmp[it.employee_id] || [], it.start, it.key); if (!r) return;
     const stint = lpDiff(r, it.start) - 1;
     if (stint > cfg.maxDays) out.push({ type: "limit", employee_id: it.employee_id, key: it.key, msg: `${nameOf(it.employee_id)}: هيشتغل ${stint} يوم متواصل (من عودته ${r}) قبل إجازة ${it.start} (الحد ${cfg.maxDays}، آخر موعد للنزول ${lpAdd(r, cfg.maxDays + 1)})` });
   });
@@ -1217,13 +1219,31 @@ const lpSuggest = (opts: { employees: any[]; items: LPItem[]; subs: any[]; cfg: 
   const rOf = (emp: any) => lpReturnBefore(emp, items.filter(x => x.employee_id === String(emp.id)), lpAdd(to, 3650));
   // الأكثر استعجالاً (أقرب آخر موعد للنزول) يتجدول أولاً
   const pool = employees.map(e => ({ e, r: rOf(e) })).sort((a, b) => (a.r ? lpAdd(a.r, cfg.maxDays + 1) : "9999").localeCompare(b.r ? lpAdd(b.r, cfg.maxDays + 1) : "9999") || subCount(String(a.e.id)) - subCount(String(b.e.id)));
-  const baseMsgs = () => new Set(lpCheck(items, subs, cfg, nameOf, employees, today).filter(w => w.type === "overlap" || w.type === "nocover" || w.type === "limit").map(w => w.msg));
-  const deptOf = (id: string) => employees.find(e => String(e.id) === id)?.department_id;
+  // فحص محدود: فقط الموظف وبدلاؤه ومن هو بديل لهم (بدل فحص كل الموظفين لكل تاريخ، وده كان بيجمّد الصفحة)
+  const subsBy: Record<string, string[]> = {}; const coveredBy: Record<string, string[]> = {};
+  subs.forEach(s => { const e = String(s.employee_id), b = String(s.substitute_id); (subsBy[e] = subsBy[e] || []).push(b); (coveredBy[b] = coveredBy[b] || []).push(e); });
+  const empById: Record<string, any> = {}; employees.forEach(e => { empById[String(e.id)] = e; });
+  let scope = new Set<string>(); let scopedItems: LPItem[] = []; let scopedEmps: any[] = []; let scopedSubs: any[] = [];
+  const setScope = (id: string) => {
+    scope = new Set<string>([id]); (subsBy[id] || []).forEach(b => scope.add(b));
+    (coveredBy[id] || []).forEach(e => { scope.add(e); (subsBy[e] || []).forEach(b => scope.add(b)); });
+    scopedItems = items.filter(x => scope.has(x.employee_id)); scopedEmps = Array.from(scope).map(i => empById[i]).filter(Boolean);
+    scopedSubs = subs.filter(s => scope.has(String(s.employee_id)));
+  };
+  const scopedWarn = (extra?: LPItem) => lpCheck(extra ? [...scopedItems, extra] : scopedItems, scopedSubs, cfg, nameOf, scopedEmps, today).filter(w => w.type === "overlap" || w.type === "nocover" || w.type === "limit");
+  const baseMsgs = () => new Set(scopedWarn().map(w => w.msg));
+  const deptOf = (id: string) => empById[id]?.department_id;
+  // عدد الغائبين في كل يوم لكل قسم (محسوب مرة واحدة ويتحدث عند إضافة إجازة)
+  const deptMaps: Record<string, Record<string, number>> = {};
+  const addToDept = (it: LPItem) => { const k = String(deptOf(it.employee_id)); const m = (deptMaps[k] = deptMaps[k] || {}); lpAbsent(it).forEach(d => { m[d] = (m[d] || 0) + 1; }); };
+  items.forEach(addToDept);
+  const deptAbs = (dep: any) => deptMaps[String(dep)] || {};
   for (const { e: emp, r } of pool) {
     const id = String(emp.id);
     const L = Math.min(daysEach, Math.floor(Number(emp.balance) || 0));
     if (!r) { result.push({ employee_id: id, r: "", start: "", days: L, note: "لا يوجد تاريخ عودة أو تعيين للموظف" }); continue; }
     if (L < 1) { result.push({ employee_id: id, r, start: "", days: 0, note: "الرصيد لا يكفي" }); continue; }
+    setScope(id);
     const base = baseMsgs();
     const minS = lpAdd(r, 2); const latest = lpAdd(r, cfg.maxDays + 1);
     const lo = from > minS ? from : minS;
@@ -1236,15 +1256,15 @@ const lpSuggest = (opts: { employees: any[]; items: LPItem[]; subs: any[]; cfg: 
     let best: { start: string; score: number } | null = null;
     for (const s of cands) {
       const cand: LPItem = { key: "p" + id, employee_id: id, start: s, days: L };
-      const w = lpCheck([...items, cand], subs, cfg, nameOf, employees, today).filter(x => (x.type === "overlap" || x.type === "nocover" || x.type === "limit") && !base.has(x.msg));
+      const w = scopedWarn(cand).filter(x => !base.has(x.msg));
       if (w.length && !(overdue && w.every(x => x.type === "limit"))) continue;
-      const mine = new Set(lpAbsent(cand)); let score = 0;
-      items.forEach(it => { if (deptOf(it.employee_id) === emp.department_id) lpAbsent(it).forEach(d => { if (mine.has(d)) score++; }); });
+      let score = 0; const dm = deptAbs(emp.department_id);
+      lpAbsent(cand).forEach(d => { score += dm[d] || 0; });
       if (!best || score < best.score) best = { start: s, score };
       if (score === 0) break;
     }
     if (best) {
-      items.push({ key: "p" + id, employee_id: id, start: best.start, days: L });
+      { const added: LPItem = { key: "p" + id, employee_id: id, start: best.start, days: L }; items.push(added); addToDept(added); }
       result.push({ employee_id: id, r, start: best.start, days: L, note: [overdue ? "متأخر عن الحد بالفعل" : "", L < daysEach ? `المدة ${L} يوم (حسب الرصيد)` : "", best.score ? `يتقاطع مع ${best.score} يوم غياب لزملاء من نفس القسم` : ""].filter(Boolean).join(" · ") });
     } else result.push({ employee_id: id, r, start: "", days: L, note: `لا توجد بداية مناسبة (آخر موعد للنزول ${latest}) بدون تداخل مع البدلاء` });
   }
@@ -1347,10 +1367,25 @@ const LeavePlanScreen = ({ employees, departments, requests, vacationTypes, subs
   const propWarnAll = React.useMemo(() => lpCheck([...existing, ...propItems], subs, cfg, nameOf, employees, todayS), [rows, existing, subs, cfg, employees]);
   const baseMsgs = new Set(warnings.map(w => w.msg));
   const propWarn = propWarnAll.filter(w => !baseMsgs.has(w.msg));
+  const [suggesting, setSuggesting] = React.useState(false); const [planMsg, setPlanMsg] = React.useState("");
   const runSuggest = () => {
+    if (suggesting) return;
+    if (!pFrom || !pTo) { setPlanMsg("⚠ اختار تاريخ البداية (من) وتاريخ النهاية (إلى) الأول."); return; }
+    if (pFrom > pTo) { setPlanMsg("⚠ تاريخ (من) لازم يكون قبل تاريخ (إلى)."); return; }
     const pool = employees.filter((e: any) => pDept === "all" || String(e.department_id) === pDept);
-    const res = lpSuggest({ employees: pool, items: existing, subs, cfg, from: pFrom, to: pTo, daysEach: Number(pDays) || 1, nameOf, today: todayS });
-    setRows(res);
+    if (!pool.length) { setPlanMsg("⚠ مفيش موظفين في القسم المختار."); return; }
+    setPlanMsg(""); setSuggesting(true);
+    // نؤجل الحساب لحظة عشان تظهر رسالة "جاري الحساب" قبل ما الصفحة تشتغل في الحساب
+    setTimeout(() => {
+      try {
+        const t0 = Date.now();
+        const res = lpSuggest({ employees: pool, items: existing, subs, cfg, from: pFrom, to: pTo, daysEach: Number(pDays) || 1, nameOf, today: todayS });
+        setRows(res); setSelP([]);
+        const okN = res.filter((r: any) => r.start).length;
+        setPlanMsg(res.length === 0 ? "ℹ لا يوجد موظفين لاقتراح إجازات لهم." : okN === 0 ? `ℹ اتحسبت الخطة لكن مفيش موظف اتحدد له موعد (${res.length} موظف). شوف عمود الملاحظات لكل موظف.` : `✓ تم اقتراح ${okN} إجازة من ${res.length} موظف (${((Date.now() - t0) / 1000).toFixed(1)} ثانية).`);
+      } catch (err: any) { console.error(err); setPlanMsg("❌ حصل خطأ أثناء حساب الخطة: " + (err?.message || "غير معروف")); }
+      setSuggesting(false);
+    }, 30);
   };
   const approvePlan = async () => {
     const ok = rows.filter(r => r.start && r.days > 0);
@@ -1553,7 +1588,8 @@ const LeavePlanScreen = ({ employees, departments, requests, vacationTypes, subs
             <label style={{ fontSize: 12, fontWeight: 800 }}>أقصى أيام إجازة (تقل حسب الرصيد)<br /><input style={{ ...inp, width: 90 }} type="number" min={1} value={pDays} onChange={e => setPDays(Number(e.target.value))} /></label>
             <label style={{ fontSize: 12, fontWeight: 800 }}>القسم<br /><select style={inp} value={pDept} onChange={e => setPDept(e.target.value)}><option value="all">كل الأقسام</option>{departments.map((d: any) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}</select></label>
             <label style={{ fontSize: 12, fontWeight: 800 }}>نوع الإجازة<br /><select style={inp} value={pType} onChange={e => setPType(e.target.value)}>{vacationTypes.map((t: any) => <option key={t.id} value={String(t.id)}>{t.name}</option>)}</select></label>
-            <button style={btn("linear-gradient(135deg,#4f46e5,#7c3aed)")} onClick={runSuggest}>✨ اقترح خطة</button>
+            <button style={btn("linear-gradient(135deg,#4f46e5,#7c3aed)")} disabled={suggesting} onClick={runSuggest}>{suggesting ? "⏳ جاري حساب الخطة..." : "✨ اقترح خطة"}</button>
+            {planMsg && <div style={{ flexBasis: "100%", fontSize: 13, fontWeight: 800, color: planMsg.startsWith("✓") ? "#059669" : planMsg.startsWith("ℹ") ? "#475569" : "#dc2626" }}>{planMsg}</div>}
           </div>
           {rows.length > 0 && (
             <div style={card}>
@@ -5162,7 +5198,7 @@ const VacationManagementSystem = () => {
             marginBottom:"18px", boxShadow:"0 12px 30px rgba(99, 102, 241, 0.45)",
             animation:"popIn 0.5s ease",
           }}>
-            <Building2 size={34} className="text-white" />
+            <svg width="46" height="46" viewBox="14 10 72 82" aria-label="شعار إجازاتي"><path d="M50 14 L82 26 V50 Q82 72 50 88 Q18 72 18 50 V26Z" fill="#fff"/><rect x="33" y="38" width="34" height="28" rx="5" fill="#c7d2fe"/><rect x="33" y="38" width="34" height="8" rx="4" fill="#4f46e5"/><path d="M41 56 L48 63 L60 50" fill="none" stroke="#4f46e5" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round"/><circle cx="50" cy="28" r="3.5" fill="#fbbf24"/></svg>
           </div>
           <h1 style={{ color:"white", fontWeight:"900", fontSize:"26px", fontFamily:"Cairo, sans-serif", margin:0 }}>نظام شؤون الموظفين</h1>
           <p style={{ color:"rgba(255,255,255,0.45)", fontSize:"14px", marginTop:"8px", fontFamily:"Cairo, sans-serif" }}>اختر طريقة تسجيل الدخول المناسبة لك</p>
@@ -5292,8 +5328,8 @@ const VacationManagementSystem = () => {
         </div>
 
         {/* تذييل */}
-        <p style={{ position:"relative", zIndex:10, color:"rgba(255,255,255,0.3)", fontSize:"12px", marginTop:"26px", fontFamily:"Cairo, sans-serif" }}>
-          © 2026 نظام شؤون الموظفين — يعمل سحابياً عبر Supabase
+        <p style={{ position:"relative", zIndex:10, color:"rgba(255,255,255,0.75)", fontSize:"13px", fontWeight:700, textAlign:"center", lineHeight:1.7, marginTop:"26px", marginBottom:"4px", padding:"0 12px", fontFamily:"Cairo, sans-serif" }}>
+          جميع الحقوق محفوظة لمالك التطبيق محمد جمال علوان
         </p>
       </div>
     );
