@@ -245,10 +245,10 @@ const calculateWorkedDays = (returnDate: string, isOnVacation: boolean = false) 
 
 // خلفيات تسجيل الدخول الموسمية: القيم الافتراضية قابلة للتعديل من صفحة المالك.
 const DEFAULT_SEASONAL_LOGIN_EVENTS = [
-  { id:"ramadan-2026", name:"رمضان", event_key:"ramadan", start_date:"2026-02-18", end_date:"2026-03-19", background_url:"/seasonal-login-ramadan.jpg", accent:"#fbbf24", enabled:true, priority:10 },
-  { id:"eid-fitr-2026", name:"عيد الفطر", event_key:"eid_fitr", start_date:"2026-03-20", end_date:"2026-03-22", background_url:"/seasonal-login-eid-fitr.jpg", accent:"#fbbf24", enabled:true, priority:20 },
-  { id:"eid-adha-2026", name:"عيد الأضحى", event_key:"eid_adha", start_date:"2026-05-27", end_date:"2026-05-30", background_url:"/seasonal-login-eid-adha.jpg", accent:"#2dd4bf", enabled:true, priority:20 },
-  { id:"mawlid-2026", name:"المولد النبوي الشريف", event_key:"mawlid", start_date:"2026-08-25", end_date:"2026-08-27", background_url:"/seasonal-login-mawlid.jpg", accent:"#34d399", enabled:true, priority:20 },
+  { id:"ramadan-2026", name:"رمضان", event_key:"ramadan", start_date:"2027-02-08", end_date:"2027-03-08", background_url:"/seasonal-login-ramadan.jpg", accent:"#fbbf24", enabled:true, priority:10 },
+  { id:"eid-fitr-2026", name:"عيد الفطر", event_key:"eid_fitr", start_date:"2027-03-09", end_date:"2027-03-11", background_url:"/seasonal-login-eid-fitr.jpg", accent:"#fbbf24", enabled:true, priority:20 },
+  { id:"eid-adha-2026", name:"عيد الأضحى", event_key:"eid_adha", start_date:"2027-05-16", end_date:"2027-05-19", background_url:"/seasonal-login-eid-adha.jpg", accent:"#2dd4bf", enabled:true, priority:20 },
+  { id:"mawlid-2026", name:"المولد النبوي الشريف", event_key:"mawlid", start_date:"2027-08-13", end_date:"2027-08-15", background_url:"/seasonal-login-mawlid.jpg", accent:"#34d399", enabled:true, priority:20 },
   { id:"jan25", name:"ذكرى ثورة 25 يناير", event_key:"jan25", start_date:"2026-01-23", end_date:"2026-01-27", background_url:"/seasonal-login-jan25.jpg", accent:"#ef4444", enabled:true, priority:5, annual:true },
 ];
 const getSeasonalLoginEvent = (events: any[] = DEFAULT_SEASONAL_LOGIN_EVENTS, date = new Date()) => {
@@ -2244,6 +2244,7 @@ const VacationManagementSystem = () => {
       return saved ? JSON.parse(saved) : DEFAULT_SEASONAL_LOGIN_EVENTS;
     } catch { return DEFAULT_SEASONAL_LOGIN_EVENTS; }
   });
+  const seasonalSavedRef = useRef<any[] | null>(null);
   const [seasonalLoginImages, setSeasonalLoginImages] = useState<any[]>([]);
   const [seasonalImageIndex, setSeasonalImageIndex] = useState(0);
   const [seasonalImageUploading, setSeasonalImageUploading] = useState(false);
@@ -2306,6 +2307,7 @@ const VacationManagementSystem = () => {
         const mergedDefaults = DEFAULT_SEASONAL_LOGIN_EVENTS.map((event: any) => ({ ...event, ...(remoteById.get(String(event.id)) || {}) }));
         const extraEvents = data.filter((event: any) => !DEFAULT_SEASONAL_LOGIN_EVENTS.some((defaultEvent: any) => String(defaultEvent.id) === String(event.id)));
         const mergedEvents = [...mergedDefaults, ...extraEvents];
+        seasonalSavedRef.current = mergedEvents;
         setSeasonalLoginEvents(mergedEvents);
         try { localStorage.setItem("vms_seasonal_login_events", JSON.stringify(mergedEvents)); } catch {}
       } catch {}
@@ -5263,23 +5265,45 @@ const VacationManagementSystem = () => {
   };
 
   const activeSeasonalLoginEvent = getSeasonalLoginEvent(seasonalLoginEvents, currentTime);
-  const persistSeasonalLoginEvents = async (nextEvents: any[]) => {
+  const persistSeasonalLoginEvents = async (nextEvents: any[], changedId?: string) => {
+    const previousEvents = seasonalSavedRef.current || seasonalLoginEvents;
     setSeasonalLoginEvents(nextEvents);
     try { localStorage.setItem("vms_seasonal_login_events", JSON.stringify(nextEvents)); } catch {}
-    const { error } = await supabase.from("seasonal_login_events").upsert(nextEvents.map((event: any) => ({
+    const rowsToSave = changedId ? nextEvents.filter((event: any) => String(event.id) === String(changedId)) : nextEvents;
+    const { error } = await supabase.from("seasonal_login_events").upsert(rowsToSave.map((event: any) => ({
       id: event.id, name: event.name, event_key: event.event_key, start_date: event.start_date, end_date: event.end_date,
       background_url: event.background_url, accent: event.accent || "#6366f1", enabled: event.enabled !== false,
       priority: Number(event.priority || 0), annual: event.annual === true,
     })), { onConflict:"id" });
-    if (error && !/relation .* does not exist|could not find the table/i.test(error.message || "")) alert("تعذر حفظ إعداد المناسبة: " + error.message);
-    else await logAction("update", "seasonal_login_events", "settings", null, nextEvents);
+    if (error && !/relation .* does not exist|could not find the table/i.test(error.message || "")) {
+      // رجّع الشاشة لآخر حالة محفوظة بدل ما تفضل تعرض قيمة رفضها السيرفر
+      setSeasonalLoginEvents(previousEvents);
+      try { localStorage.setItem("vms_seasonal_login_events", JSON.stringify(previousEvents)); } catch {}
+      alert("تعذر حفظ إعداد المناسبة: " + error.message);
+    }
+    else {
+      seasonalSavedRef.current = nextEvents;
+      await logAction("update", "seasonal_login_events", "settings", null, changedId ? rowsToSave : nextEvents);
+    }
   };
   const updateSeasonalLoginEvent = async (eventId: string, patch: any) => {
-    await persistSeasonalLoginEvents(seasonalLoginEvents.map(event => String(event.id) === String(eventId) ? { ...event, ...patch } : event));
+    await persistSeasonalLoginEvents(seasonalLoginEvents.map(event => String(event.id) === String(eventId) ? { ...event, ...patch } : event), eventId);
   };
   const persistSeasonalEventField = async (eventId: string, patch: any) => {
-    const nextEvents = seasonalLoginEvents.map(event => String(event.id) === String(eventId) ? { ...event, ...patch } : event);
-    await persistSeasonalLoginEvents(nextEvents);
+    const current: any = seasonalLoginEvents.find(event => String(event.id) === String(eventId));
+    if (!current) return;
+    const merged: any = { ...current, ...patch };
+    // تاريخ فاضي أو غير صالح: لا يتم الحفظ (قيد قاعدة البيانات يرفضه)
+    if ("start_date" in patch || "end_date" in patch) {
+      const okDate = (v: any) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ""));
+      if (!okDate(merged.start_date) || !okDate(merged.end_date)) return;
+      // لو النهاية قبل البداية نضبط التاريخ التاني تلقائيًا بدل ما السيرفر يرفض الحفظ
+      if (merged.end_date < merged.start_date) {
+        if ("start_date" in patch) merged.end_date = merged.start_date;
+        else merged.start_date = merged.end_date;
+      }
+    }
+    await persistSeasonalLoginEvents(seasonalLoginEvents.map(event => String(event.id) === String(eventId) ? merged : event), eventId);
   };
   const resetSeasonalLoginEvents = async () => {
     if (window.confirm("هل تريد إعادة جميع خلفيات المناسبات إلى الإعدادات الافتراضية؟")) await persistSeasonalLoginEvents(DEFAULT_SEASONAL_LOGIN_EVENTS);
