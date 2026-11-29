@@ -18,7 +18,79 @@ import {
 // ==================== SUPABASE CONFIG ====================
 const supabaseUrl = process.env.REACT_APP_SUPABASE_URL || "https://rxeminlotawcfqalxoqy.supabase.co";
 const supabaseKey = process.env.REACT_APP_SUPABASE_ANON_KEY || "sb_publishable_nExTWl7CRubKfDuiqbX1Sw_EwyMdUoX";
-const supabase = createClient(supabaseUrl, supabaseKey);
+const rawSupabase = createClient(supabaseUrl, supabaseKey, { auth: { persistSession: false, autoRefreshToken: false } });
+
+// ==================== SECURE API LAYER ====================
+// كل القراءة/الكتابة بتعدي على دالة api_query في Supabase، والسيرفر هو اللي بيتحقق من الجلسة والصلاحيات.
+// المفتاح العام وحده مبقاش يقدر يقرا أو يكتب أي جدول مباشرة (RLS مقفول).
+const TOKEN_KEY = "vms_session_token";
+const getToken = (): string | null => { try { return sessionStorage.getItem(TOKEN_KEY); } catch { return null; } };
+const setToken = (t: string | null) => { try { if (t) sessionStorage.setItem(TOKEN_KEY, t); else sessionStorage.removeItem(TOKEN_KEY); } catch {} };
+let onSessionExpired: (() => void) | null = null;
+const secureLogout = () => {
+  const t = getToken();
+  setToken(null);
+  try { localStorage.removeItem("vms_currentUser"); } catch {}
+  if (t) { try { rawSupabase.rpc("app_logout", { p_token: t }).then(() => {}, () => {}); } catch {} }
+};
+
+class SecureQuery {
+  spec: any;
+  mode: "" | "single" | "maybe" = "";
+  explicitOp = false;
+  constructor(table: string) { this.spec = { table, op: "select", columns: "*", filters: [], order: [] }; }
+  select(cols: string = "*") { if (!this.explicitOp) { this.spec.op = "select"; this.spec.columns = cols; } return this; }
+  insert(values: any) { this.spec.op = "insert"; this.spec.values = values; this.explicitOp = true; return this; }
+  update(values: any) { this.spec.op = "update"; this.spec.values = values; this.explicitOp = true; return this; }
+  upsert(values: any, opts?: { onConflict?: string }) { this.spec.op = "upsert"; this.spec.values = values; if (opts?.onConflict) this.spec.onConflict = opts.onConflict; this.explicitOp = true; return this; }
+  delete() { this.spec.op = "delete"; this.explicitOp = true; return this; }
+  private f(c: string, o: string, v: any) { this.spec.filters.push({ c, o, v }); return this; }
+  eq(c: string, v: any) { return this.f(c, "eq", v); }
+  neq(c: string, v: any) { return this.f(c, "neq", v); }
+  in(c: string, v: any[]) { return this.f(c, "in", v); }
+  gt(c: string, v: any) { return this.f(c, "gt", v); }
+  gte(c: string, v: any) { return this.f(c, "gte", v); }
+  lt(c: string, v: any) { return this.f(c, "lt", v); }
+  lte(c: string, v: any) { return this.f(c, "lte", v); }
+  is(c: string, v: any) { return this.f(c, "is", v); }
+  order(c: string, opts?: { ascending?: boolean }) { this.spec.order.push({ c, asc: opts?.ascending !== false }); return this; }
+  limit(n: number) { this.spec.limit = n; return this; }
+  single() { this.mode = "single"; return this; }
+  maybeSingle() { this.mode = "maybe"; return this; }
+  async run(): Promise<any> {
+    const token = getToken();
+    try {
+      const { data, error }: any = await rawSupabase.rpc("api_query", { p_token: token, p_spec: this.spec });
+      if (error) {
+        if (token && /unauthorized/i.test(error.message || "")) { setToken(null); if (onSessionExpired) onSessionExpired(); }
+        return { data: null, error, count: null };
+      }
+      const rows: any[] = Array.isArray(data) ? data : [];
+      if (this.mode === "single") {
+        if (rows.length !== 1) return { data: null, error: { message: "JSON object requested, multiple (or no) rows returned", code: "PGRST116" }, count: null };
+        return { data: rows[0], error: null, count: null };
+      }
+      if (this.mode === "maybe") return { data: rows[0] ?? null, error: null, count: null };
+      return { data: rows, error: null, count: rows.length };
+    } catch (e: any) {
+      return { data: null, error: { message: e?.message || "network error" }, count: null };
+    }
+  }
+  then(res: any, rej: any) { return this.run().then(res, rej); }
+}
+const supabase: any = {
+  from: (table: string) => new SecureQuery(table),
+  rpc: (name: string, args?: any) => rawSupabase.rpc(name, args),
+  storage: rawSupabase.storage,
+  functions: {
+    invoke: (name: string, opts: any = {}) =>
+      rawSupabase.functions.invoke(name, { ...opts, body: { ...(opts.body || {}), session_token: getToken() } }),
+  },
+};
+
+// منع حقن HTML في التقارير والطباعة
+const esc = (v: any): string =>
+  String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" } as any)[c]);
 
 // ==================== EMAILJS CONFIG ====================
 const EMAILJS_SERVICE_ID  = process.env.REACT_APP_EMAILJS_SERVICE_ID  || "service_1fmr5dt";
@@ -36,58 +108,6 @@ const ADMIN_EMAIL = "mohamedgamal199681945@gmail.com";
 // ==================== EMAIL SENDER ====================
 // منع تكرار إيميلات تلقائية (return_reminder) بس - مش إيميلات الموافقة/الرفض
 const autoEmailCache = new Set<string>();
-
-const hashPassword = async (password: string): Promise<string> => {
-  const msgBuffer = new TextEncoder().encode(password);
-  const hashBuffer = await crypto.subtle.digest("SHA-256", msgBuffer);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map(b => b.toString(16).padStart(2, "0")).join("");
-};
-
-const PBKDF2_ITERATIONS = 100_000;
-const PBKDF2_PREFIX = "pbkdf2:";
-
-const hashPin = async (pin: string): Promise<string> => {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const keyMaterial = await crypto.subtle.importKey(
-    "raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveBits"]
-  );
-  const derived = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", salt, iterations: PBKDF2_ITERATIONS, hash: "SHA-256" },
-    keyMaterial, 256
-  );
-  const toHex = (buf: ArrayBuffer) =>
-    Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
-  const saltHex = Array.from(salt).map(b => b.toString(16).padStart(2, "0")).join("");
-  return `${PBKDF2_PREFIX}${saltHex}:${toHex(derived)}`;
-};
-
-const verifyPin = async (inputPin: string, storedValue: string): Promise<boolean> => {
-  if (!storedValue) return false;
-  if (storedValue.startsWith(PBKDF2_PREFIX)) {
-    const parts = storedValue.slice(PBKDF2_PREFIX.length).split(":");
-    if (parts.length !== 2) return false;
-    const [saltHex, expectedHex] = parts;
-    if (!/^[0-9a-f]{32}$/i.test(saltHex) || !/^[0-9a-f]{64}$/i.test(expectedHex)) return false;
-    const saltBytes = saltHex.match(/.{2}/g)!.map(b => parseInt(b, 16));
-    const salt = new Uint8Array(saltBytes);
-    try {
-      const keyMaterial = await crypto.subtle.importKey(
-        "raw", new TextEncoder().encode(inputPin), "PBKDF2", false, ["deriveBits"]
-      );
-      const derived = await crypto.subtle.deriveBits(
-        { name: "PBKDF2", salt, iterations: PBKDF2_ITERATIONS, hash: "SHA-256" },
-        keyMaterial, 256
-      );
-      const actualHex = Array.from(new Uint8Array(derived))
-        .map(b => b.toString(16).padStart(2, "0")).join("");
-      return actualHex === expectedHex;
-    } catch {
-      return false;
-    }
-  }
-  return inputPin === storedValue;
-};
 
 const sendEmail = async (templateId: string, toEmail: string, params: Record<string, any>, preventDuplicate = false) => {
   if (!toEmail || !templateId) return;
@@ -471,13 +491,13 @@ const buildLinahTemplateHTML = (selectedRows: any[]) => {
       <tr>
         <td class="col-num">${toArabicDigits(i+1)}</td>
         <td class="col-code">${toArabicDigits(row?.emp?.code)}</td>
-        <td class="col-name">${row?.emp?.name||""}</td>
-        <td class="col-position">${row?.emp?.position||""}</td>
+        <td class="col-name">${esc(row?.emp?.name)}</td>
+        <td class="col-position">${esc(row?.emp?.position)}</td>
         <td class="col-balance">${row ? toArabicDigits(originalBalance) : ""}</td>
         <td class="col-date">${row?.lastReq?.start_date ? toArabicDigits(new Date(row.lastReq.start_date).toLocaleDateString("ar-EG")) : ""}</td>
         <td class="col-date-end">${row?.end ? toArabicDigits(new Date(row.end).toLocaleDateString("ar-EG")) : ""}</td>
         <td class="col-days">${row?.lastReq?.days ? toArabicDigits(row.lastReq.days) : ""}</td>
-        <td class="col-type">${row?.vacType?.name||""}</td>
+        <td class="col-type">${esc(row?.vacType?.name)}</td>
         <td class="col-record"></td>
       </tr>`;
       }).join("")}
@@ -1027,6 +1047,583 @@ const MultiSelectDropdown = ({
 };
 
 
+const DashboardPlus = ({ employees, requests, vacationTypes, departments, getStatus, onNewEmp, onDirect, onExport, onGo }: any) => {
+  const now = new Date();
+  const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const todayS = iso(now);
+  const in7 = iso(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 7));
+  const approved = requests.filter((r: any) => r.status === "approved");
+  const months = Array.from({ length: 6 }, (_, i) => { const d = new Date(now.getFullYear(), now.getMonth() - 3 + i, 1); return { key: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`, label: d.toLocaleDateString("ar-EG", { month: "short" }), cur: i === 3 }; });
+  const perMonth = months.map(m => ({ ...m, days: approved.filter((r: any) => String(r.effective_start_date || r.start_date).slice(0, 7) === m.key).reduce((s: number, r: any) => s + (Number(r.days) || 0), 0), count: approved.filter((r: any) => String(r.effective_start_date || r.start_date).slice(0, 7) === m.key).length })).reverse();
+  const maxD = Math.max(1, ...perMonth.map(m => m.days));
+  const upcoming = approved.map((r: any) => ({ r, s: String(r.effective_start_date || r.start_date).slice(0, 10) })).filter((x: any) => x.s >= todayS && x.s <= in7).sort((a: any, b: any) => a.s.localeCompare(b.s));
+  const depts = departments.map((d: any) => { const es = employees.filter((e: any) => e.department_id === d.id); const on = es.filter((e: any) => getStatus(e) === "إجازة").length; const avg = es.length ? Math.round(es.reduce((s: number, e: any) => s + (Number(e.balance) || 0), 0) / es.length * 10) / 10 : 0; return { d, n: es.length, on, avg }; }).filter((x: any) => x.n > 0);
+  const card = { background: "white", borderRadius: "20px", border: "1px solid #eef0f6", boxShadow: "0 10px 28px rgba(30, 41, 59, 0.06)", padding: "22px" } as any;
+  const title = (t: string, sub: string, g: string[]) => (
+    <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 16 }}>
+      <div style={{ width: 40, height: 40, borderRadius: 12, background: `linear-gradient(135deg, ${g[0]}, ${g[1]})`, boxShadow: `0 8px 18px ${g[0]}55`, flexShrink: 0 }} />
+      <div><div style={{ fontWeight: 900, fontSize: 16, color: "#1e293b" }}>{t}</div><div style={{ fontSize: 12, color: "#94a3b8", fontWeight: 700 }}>{sub}</div></div>
+    </div>
+  );
+  const qa = (label: string, g: string[], fn: any, icon: string) => (
+    <button onClick={fn} style={{ flex: "1 1 190px", display: "flex", alignItems: "center", gap: 12, background: `linear-gradient(135deg, ${g[0]}, ${g[1]})`, color: "white", border: "none", borderRadius: 18, padding: "16px 20px", fontWeight: 900, fontSize: 15, cursor: "pointer", fontFamily: "inherit", boxShadow: `0 10px 24px ${g[0]}55`, transition: "transform .2s" }} onMouseEnter={e => (e.currentTarget.style.transform = "translateY(-3px)")} onMouseLeave={e => (e.currentTarget.style.transform = "none")}>
+      <span style={{ width: 36, height: 36, borderRadius: 11, background: "rgba(255,255,255,.22)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 18 }}>{icon}</span>{label}
+    </button>
+  );
+  const BW = 54, GAP = 26, H = 170, W = months.length * (BW + GAP) + GAP;
+  return (
+    <div style={{ display: "grid", gap: 20 }}>
+      <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
+        {qa("موظف جديد", ["#4f46e5", "#7c3aed"], onNewEmp, "＋")}
+        {qa("إضافة إجازة مباشرة", ["#f59e0b", "#d97706"], onDirect, "☀")}
+        {qa("تصدير الموظفين Excel", ["#10b981", "#059669"], onExport, "⇩")}
+        {qa("مراجعة الطلبات", ["#0ea5e9", "#2563eb"], () => onGo("requests"), "✓")}
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", gap: 20 }}>
+        <div style={card}>
+          {title("الإجازات المعتمدة شهريًا", "عدد أيام الإجازة حسب شهر البداية (٣ شهور سابقة · الحالي · شهرين قادمين)", ["#6366f1", "#4f46e5"])}
+          <svg viewBox={`0 0 ${W} ${H + 46}`} style={{ width: "100%", height: "auto", maxHeight: 260 }}>
+            <defs><linearGradient id="dpBar" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#818cf8" /><stop offset="100%" stopColor="#4f46e5" /></linearGradient><linearGradient id="dpCur" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#fbbf24" /><stop offset="100%" stopColor="#d97706" /></linearGradient></defs>
+            {[0, .25, .5, .75, 1].map(f => <line key={f} x1="0" x2={W} y1={H - H * f + 20} y2={H - H * f + 20} stroke="#eef0f6" strokeWidth="1" />)}
+            {perMonth.map((m, i) => { const h = Math.round(m.days / maxD * (H - 10)); const x = GAP + i * (BW + GAP); return (
+              <g key={m.key}>
+                <title>{`${m.label}: ${m.days} يوم في ${m.count} طلب`}</title>
+                <rect x={x} y={H + 20 - Math.max(h, 3)} width={BW} height={Math.max(h, 3)} rx="10" fill={m.cur ? "url(#dpCur)" : "url(#dpBar)"} opacity={m.days ? 1 : .25} />
+                <text x={x + BW / 2} y={H + 14 - Math.max(h, 3)} textAnchor="middle" fontSize="14" fontWeight="900" fill="#1e293b">{m.days}</text>
+                <text x={x + BW / 2} y={H + 42} textAnchor="middle" fontSize="13" fontWeight="800" fill={m.cur ? "#d97706" : "#64748b"}>{m.label}</text>
+              </g>); })}
+          </svg>
+        </div>
+        <div style={card}>
+          {title("إجازات قادمة خلال ٧ أيام", `${upcoming.length} إجازة معتمدة تبدأ قريبًا`, ["#f59e0b", "#d97706"])}
+          <div style={{ display: "grid", gap: 8, maxHeight: 250, overflowY: "auto" }}>
+            {upcoming.length === 0 && <div style={{ textAlign: "center", color: "#94a3b8", fontWeight: 700, padding: 24, fontSize: 13 }}>لا توجد إجازات تبدأ خلال الأسبوع القادم</div>}
+            {upcoming.map(({ r, s }: any) => { const emp = employees.find((e: any) => String(e.id) === String(r.employee_id)); const dept = departments.find((d: any) => d.id === emp?.department_id); const vt = vacationTypes.find((v: any) => String(v.id) === String(r.vacation_type_id)); const diff = Math.round((new Date(s + "T00:00:00").getTime() - new Date(todayS + "T00:00:00").getTime()) / 86400000);
+              return (
+                <div key={r.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, background: "#f8fafc", borderRadius: 14, padding: "10px 14px", border: "1px solid #eef0f6" }}>
+                  <div><div style={{ fontWeight: 800, fontSize: 13, color: "#1e293b" }}>{emp?.name || r.employee_name}</div><div style={{ fontSize: 11, color: "#94a3b8", fontWeight: 700 }}>{dept?.name || ""}{vt ? ` · ${vt.name}` : ""} · {r.days} يوم</div></div>
+                  <span style={{ background: diff === 0 ? "#fef3c7" : "#eef2ff", color: diff === 0 ? "#92400e" : "#4338ca", padding: "4px 12px", borderRadius: 99, fontSize: 11, fontWeight: 900, whiteSpace: "nowrap" }}>{diff === 0 ? "اليوم" : diff === 1 ? "غدًا" : `بعد ${diff} أيام`}</span>
+                </div>); })}
+          </div>
+        </div>
+      </div>
+      <div style={card}>
+        {title("ملخص الأقسام", "الموظفون في إجازة الآن ومتوسط الرصيد لكل قسم", ["#a855f7", "#9333ea"])}
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 14 }}>
+          {depts.map(({ d, n, on, avg }: any) => { const pct = Math.round(on / n * 100); const bc = avg < 5 ? "#ef4444" : avg < 10 ? "#f59e0b" : "#10b981"; return (
+            <div key={d.id} style={{ border: "1px solid #eef0f6", borderRadius: 16, padding: 16, background: "#fcfcff" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}><b style={{ color: "#1e293b", fontSize: 14 }}>{d.name}</b><span style={{ fontSize: 11, color: "#64748b", fontWeight: 800, background: "#eef2ff", padding: "2px 10px", borderRadius: 99 }}>{n} موظف</span></div>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, fontWeight: 800, color: "#64748b", marginBottom: 6 }}><span>في إجازة الآن</span><span style={{ color: on ? "#d97706" : "#10b981" }}>{on} ({pct}%)</span></div>
+              <div style={{ height: 7, background: "#eef0f6", borderRadius: 99, overflow: "hidden", marginBottom: 12 }}><div style={{ height: "100%", width: `${Math.max(pct, on ? 4 : 0)}%`, background: "linear-gradient(90deg,#f59e0b,#d97706)", borderRadius: 99 }} /></div>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, fontWeight: 800, color: "#64748b", marginBottom: 6 }}><span>متوسط الرصيد</span><span style={{ color: bc }}>{avg} يوم</span></div>
+              <div style={{ height: 7, background: "#eef0f6", borderRadius: 99, overflow: "hidden" }}><div style={{ height: "100%", width: `${Math.min(100, avg / 30 * 100)}%`, background: bc, borderRadius: 99 }} /></div>
+            </div>); })}
+          {depts.length === 0 && <div style={{ color: "#94a3b8", fontWeight: 700, fontSize: 13 }}>لا توجد أقسام بها موظفون</div>}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ==================== خطة الإجازات: المنطق ====================
+// القاعدة (حسب محمد): الموظف يحتسب أيام عمله من تاريخ عودته، كل الأيام (بدون ويك إند أو عطلات رسمية) حتى ينزل إجازة.
+// آخر يوم عمل D، اليوم التالي يوم سفر، وتبدأ الإجازة (start_date في الطلب) في D+2، وتاريخ العودة = آخر يوم إجازة + 1.
+// أيام العمل المتواصلة قبل الإجازة = start - العودة - 1، ويجب ألا تزيد عن الحد (20 أو 25).
+type LPCfg = { maxDays: number; overlap: "all" | "any" };
+const LP_NEAR = 5; // أقل من أو يساوي 5 أيام على الحد = لون أصفر
+const LP_DEFAULT: LPCfg = { maxDays: 20, overlap: "all" };
+type LPItem = { key: string; employee_id: string; start: string; days: number; back?: string; pending?: boolean };
+const lpAdd = (iso: string, n: number) => { const d = new Date(iso + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+const lpDiff = (a: string, b: string) => Math.round((new Date(b + "T00:00:00Z").getTime() - new Date(a + "T00:00:00Z").getTime()) / 86400000);
+const lpBack = (it: { start: string; days: number; back?: string }) => it.back || lpAdd(it.start, Number(it.days) || 0);
+// أيام الغياب = أيام الإجازة فقط (يوم السفر قبل البداية ليس عمل ولا غياب)
+const lpAbsent = (it: { start: string; days: number; back?: string }) => { const n = Math.max(0, lpDiff(it.start, lpBack(it))); return Array.from({ length: n }, (_, i) => lpAdd(it.start, i)); };
+const lpParseCfg = (rows: any[]): LPCfg => {
+  const m: any = {}; (rows || []).forEach(r => { m[r.key] = r.value; });
+  const n = Number(m.max_work_days);
+  return { maxDays: n > 0 ? n : LP_DEFAULT.maxDays, overlap: m.overlap_mode === "any" ? "any" : "all" };
+};
+const lpDate = (v: any) => (v ? String(v).slice(0, 10) : "");
+// عناصر الإجازات: كل الطلبات المعتمدة والمعلّقة (بدون الراحة والمأمورية لأنها لا تقطع فترة العمل)
+const lpItemsFromRequests = (requests: any[], vacationTypes: any[] = []): LPItem[] => requests
+  .filter(r => (r.status === "approved" || r.status === "pending") && !isRestVacationRequest(r, vacationTypes) && !isMissionVacationRequest(r, vacationTypes))
+  .map(r => {
+    const start = lpDate(r.effective_start_date || r.start_date);
+    return { key: "r" + r.id, employee_id: String(r.employee_id), start, days: Number(r.days) || 0, back: r.actual_return_date ? lpDate(r.actual_return_date) : undefined, pending: r.status === "pending" };
+  }).filter(it => it.start && it.days > 0);
+// إجازات مسجلة على الموظف مباشرة (حالة إجازة + بداية + عودة) بدون طلب مقابل لها
+const lpItemsFromEmployees = (emps: any[], items: LPItem[], today: string): LPItem[] => (emps || []).filter(e => e.status === "إجازة" && lpDate(e.leave_start_date) && lpDate(e.return_date) > today)
+  .filter(e => !items.some(it => it.employee_id === String(e.id) && lpAbsent(it).includes(today)))
+  .map(e => ({ key: "e" + e.id, employee_id: String(e.id), start: lpDate(e.leave_start_date), days: Math.max(1, lpDiff(lpDate(e.leave_start_date), lpDate(e.return_date))), back: lpDate(e.return_date) }));
+// تاريخ آخر عودة قبل تاريخ معيّن: أحدث (تاريخ عودة الموظف / نهاية إجازة سابقة)، وإلا تاريخ التعيين
+const lpReturnBefore = (emp: any, items: LPItem[], start: string, excludeKey = ""): string => {
+  const c: string[] = [];
+  const ret = lpDate(emp?.return_date); const hire = lpDate(emp?.hire_date);
+  if (ret && ret <= lpAdd(start, -1)) c.push(ret);
+  items.forEach(it => { if (it.key !== excludeKey && it.start < start) { const b = lpBack(it); if (b <= lpAdd(start, -1)) c.push(b); } });
+  if (!c.length && hire && hire <= lpAdd(start, -1)) c.push(hire);
+  return c.sort().pop() || "";
+};
+type LPWarn = { type: "limit" | "over" | "due" | "overlap" | "nocover"; employee_id: string; msg: string; key?: string };
+const lpCheck = (items: LPItem[], subs: any[], cfg: LPCfg, nameOf: (id: string) => string, emps: any[], today: string): LPWarn[] => {
+  const out: LPWarn[] = [];
+  const byEmp: Record<string, LPItem[]> = {}; items.forEach(it => { (byEmp[it.employee_id] = byEmp[it.employee_id] || []).push(it); });
+  const empOf = (id: string) => (emps || []).find((e: any) => String(e.id) === id);
+  // 1) حد أيام العمل المتواصلة قبل كل إجازة قادمة
+  items.forEach(it => {
+    if (it.start < today) return;
+    const emp = empOf(it.employee_id); if (!emp) return;
+    const r = lpReturnBefore(emp, items.filter(x => x.employee_id === it.employee_id), it.start, it.key); if (!r) return;
+    const stint = lpDiff(r, it.start) - 1;
+    if (stint > cfg.maxDays) out.push({ type: "limit", employee_id: it.employee_id, key: it.key, msg: `${nameOf(it.employee_id)}: هيشتغل ${stint} يوم متواصل (من عودته ${r}) قبل إجازة ${it.start} (الحد ${cfg.maxDays}، آخر موعد للنزول ${lpAdd(r, cfg.maxDays + 1)})` });
+  });
+  // 2) موظفين شغالين الآن بدون إجازة قادمة: تجاوز أو اقتراب من الحد
+  (emps || []).forEach((emp: any) => {
+    const id = String(emp.id); const mine = byEmp[id] || [];
+    if (mine.some(it => it.start >= today)) return;
+    if (mine.some(it => lpAbsent(it).includes(today))) return;
+    const r = lpReturnBefore(emp, mine, lpAdd(today, 1)); if (!r) return;
+    const stint = lpDiff(r, today) + 1; const deadline = lpAdd(r, cfg.maxDays + 1);
+    if (stint > cfg.maxDays) out.push({ type: "over", employee_id: id, msg: `${nameOf(id)}: شغال ${stint} يوم متواصل من ${r} بدون إجازة مجدولة (الحد ${cfg.maxDays})` });
+    else if (cfg.maxDays - stint <= LP_NEAR) out.push({ type: "due", employee_id: id, msg: `${nameOf(id)}: شغال ${stint} يوم من ${r} وباقي ${cfg.maxDays - stint} يوم على الحد. آخر موعد لبدء الإجازة ${deadline}` });
+  });
+  // 3) تداخل الموظف مع البدلاء (أيام الإجازة فقط)
+  const abs: Record<string, Set<string>> = {};
+  items.forEach(it => { const s = (abs[it.employee_id] = abs[it.employee_id] || new Set()); lpAbsent(it).forEach(d => s.add(d)); });
+  const subMap: Record<string, string[]> = {};
+  subs.forEach(s => { const e = String(s.employee_id), b = String(s.substitute_id); (subMap[e] = subMap[e] || []).push(b); });
+  const rng = (days: string[]) => { if (days.length === 1) return days[0]; return lpDiff(days[0], days[days.length - 1]) + 1 === days.length ? `${days[0]} → ${days[days.length - 1]} (${days.length} يوم)` : `${days.length} يوم متفرقة بين ${days[0]} و ${days[days.length - 1]}`; };
+  if (cfg.overlap === "any") {
+    const seen = new Set<string>();
+    Object.keys(subMap).forEach(e => subMap[e].forEach(b => {
+      const pk = [e, b].sort().join("|"); if (seen.has(pk)) return; seen.add(pk);
+      const A = abs[e], B = abs[b]; if (!A || !B) return;
+      const common = Array.from(A).filter(d => B.has(d) && d >= today).sort();
+      if (common.length) out.push({ type: "overlap", employee_id: e, msg: `${nameOf(e)} و بديله ${nameOf(b)} غايبين معًا: ${rng(common)}` });
+    }));
+  } else {
+    Object.keys(subMap).forEach(e => {
+      const A = abs[e]; if (!A) return;
+      const uncovered = Array.from(A).filter(d => d >= today && subMap[e].every(b => abs[b] && abs[b].has(d))).sort();
+      if (uncovered.length) out.push({ type: "nocover", employee_id: e, msg: `${nameOf(e)}: كل البدلاء (${subMap[e].map(nameOf).join("، ")}) غايبين معه: ${rng(uncovered)}` });
+    });
+  }
+  return out;
+};
+const lpSuggest = (opts: { employees: any[]; items: LPItem[]; subs: any[]; cfg: LPCfg; from: string; to: string; daysEach: number; nameOf: (id: string) => string; today: string }) => {
+  const { employees, subs, cfg, from, to, daysEach, nameOf, today } = opts;
+  const items: LPItem[] = [...opts.items]; const result: any[] = [];
+  const subCount = (id: string) => subs.filter(s => String(s.employee_id) === id).length;
+  const rOf = (emp: any) => lpReturnBefore(emp, items.filter(x => x.employee_id === String(emp.id)), lpAdd(to, 3650));
+  // الأكثر استعجالاً (أقرب آخر موعد للنزول) يتجدول أولاً
+  const pool = employees.map(e => ({ e, r: rOf(e) })).sort((a, b) => (a.r ? lpAdd(a.r, cfg.maxDays + 1) : "9999").localeCompare(b.r ? lpAdd(b.r, cfg.maxDays + 1) : "9999") || subCount(String(a.e.id)) - subCount(String(b.e.id)));
+  const baseMsgs = () => new Set(lpCheck(items, subs, cfg, nameOf, employees, today).filter(w => w.type === "overlap" || w.type === "nocover" || w.type === "limit").map(w => w.msg));
+  const deptOf = (id: string) => employees.find(e => String(e.id) === id)?.department_id;
+  for (const { e: emp, r } of pool) {
+    const id = String(emp.id);
+    const L = Math.min(daysEach, Math.floor(Number(emp.balance) || 0));
+    if (!r) { result.push({ employee_id: id, r: "", start: "", days: L, note: "لا يوجد تاريخ عودة أو تعيين للموظف" }); continue; }
+    if (L < 1) { result.push({ employee_id: id, r, start: "", days: 0, note: "الرصيد لا يكفي" }); continue; }
+    const base = baseMsgs();
+    const minS = lpAdd(r, 2); const latest = lpAdd(r, cfg.maxDays + 1);
+    const lo = from > minS ? from : minS;
+    const overdue = latest < lo;
+    if (!overdue && lo > to) { result.push({ employee_id: id, r, start: "", days: L, note: `عودته ${r}، خارج النطاق المحدد (آخر موعد للنزول ${latest})` }); continue; }
+    const hi = overdue ? lpAdd(lo, 10) : (latest < to ? latest : to);
+    const cands: string[] = [];
+    if (overdue) for (let s = lo; s <= hi; s = lpAdd(s, 1)) cands.push(s);
+    else for (let s = hi; s >= lo; s = lpAdd(s, -1)) cands.push(s);
+    let best: { start: string; score: number } | null = null;
+    for (const s of cands) {
+      const cand: LPItem = { key: "p" + id, employee_id: id, start: s, days: L };
+      const w = lpCheck([...items, cand], subs, cfg, nameOf, employees, today).filter(x => (x.type === "overlap" || x.type === "nocover" || x.type === "limit") && !base.has(x.msg));
+      if (w.length && !(overdue && w.every(x => x.type === "limit"))) continue;
+      const mine = new Set(lpAbsent(cand)); let score = 0;
+      items.forEach(it => { if (deptOf(it.employee_id) === emp.department_id) lpAbsent(it).forEach(d => { if (mine.has(d)) score++; }); });
+      if (!best || score < best.score) best = { start: s, score };
+      if (score === 0) break;
+    }
+    if (best) {
+      items.push({ key: "p" + id, employee_id: id, start: best.start, days: L });
+      result.push({ employee_id: id, r, start: best.start, days: L, note: [overdue ? "متأخر عن الحد بالفعل" : "", L < daysEach ? `المدة ${L} يوم (حسب الرصيد)` : "", best.score ? `يتقاطع مع ${best.score} يوم غياب لزملاء من نفس القسم` : ""].filter(Boolean).join(" · ") });
+    } else result.push({ employee_id: id, r, start: "", days: L, note: `لا توجد بداية مناسبة (آخر موعد للنزول ${latest}) بدون تداخل مع البدلاء` });
+  }
+  return result;
+};
+
+// ==================== خطة الإجازات: تصدير / طباعة / مشاركة ====================
+const lpEsc = (v: any) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" } as any)[c]);
+const lpHTML = (title: string, headers: string[], rows: any[][]) =>
+  `<html dir="rtl"><head><meta charset="utf-8"><title>${lpEsc(title)}</title><style>body{font-family:Arial,Tahoma,sans-serif;padding:24px;direction:rtl;background:#fff}h2{color:#1e293b;margin:0 0 4px}p{color:#64748b;font-size:12px;margin:0 0 14px}table{border-collapse:collapse;width:100%;border:2px solid #94a3b8;font-size:13px}th{background:#4f46e5;color:#fff;font-weight:900;border:1px solid #94a3b8;padding:10px 8px;text-align:center}td{border:1px solid #94a3b8;padding:9px 8px;text-align:center;color:#1e293b}tr:nth-child(even) td{background:#fafafa}</style></head><body><h2>${lpEsc(title)}</h2><p>${new Date().toISOString().slice(0, 10)} · ${rows.length} صف</p><table><thead><tr>${headers.map(h => `<th>${lpEsc(h)}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(c => `<td>${lpEsc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></body></html>`;
+const lpExcel = (title: string, headers: string[], rows: any[][]) => {
+  const ws = XLSX.utils.aoa_to_sheet([headers, ...rows.map(r => r.map(c => c ?? ""))]);
+  ws["!cols"] = headers.map((h, i) => ({ wch: Math.min(40, Math.max(String(h).length + 4, ...rows.map(r => String(r[i] ?? "").length + 2))) }));
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, title.slice(0, 30));
+  (wb as any).Workbook = { Views: [{ RTL: true }] };
+  XLSX.writeFile(wb, `${title}-${new Date().toISOString().slice(0, 10)}.xlsx`);
+};
+const lpPrint = (title: string, headers: string[], rows: any[][]) => printHTMLContent(lpHTML(title, headers, rows));
+const lpShareImage = async (title: string, headers: string[], rows: any[][]) => {
+  const wrap = document.createElement("div");
+  wrap.style.cssText = "position:fixed;top:-9999px;left:-9999px;background:#fff;width:1100px;";
+  wrap.innerHTML = lpHTML(title, headers, rows);
+  document.body.appendChild(wrap);
+  try {
+    const canvas = await html2canvas(wrap, { scale: 2, useCORS: true, backgroundColor: "#ffffff" });
+    document.body.removeChild(wrap);
+    canvas.toBlob(async (blob) => {
+      if (!blob) return;
+      const file = new File([blob], `${title}-${new Date().toISOString().slice(0, 10)}.png`, { type: "image/png" });
+      if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file], title }); } catch {} }
+      else { const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = file.name; a.click(); URL.revokeObjectURL(url); }
+    }, "image/png");
+  } catch (e: any) { try { document.body.removeChild(wrap); } catch {} alert("تعذر تجهيز الصورة: " + (e?.message || "")); }
+};
+const lpBtnS = (bg: string, col = "white") => ({ background: bg, color: col, border: "none", borderRadius: 12, padding: "9px 14px", fontWeight: 800, fontSize: 13, cursor: "pointer", fontFamily: "inherit" } as any);
+// شريط الأدوات فوق الجداول: تصدير Excel / طباعة / مشاركة صورة / حذف المحدد
+const LPBar = ({ count, total, data, title, canDelete, deleteLabel, onDelete }: any) => {
+  const get = () => data();
+  return (
+    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", margin: "0 0 12px" }}>
+      <span style={{ fontSize: 12, fontWeight: 800, color: count ? "#4338ca" : "#94a3b8" }}>{count ? `${count} محدد من ${total}` : `لم يتم تحديد صفوف (الأزرار تعمل على الكل: ${total})`}</span>
+      <div style={{ marginRight: "auto", display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <button data-lp="excel" style={lpBtnS("#059669")} onClick={() => { const d = get(); if (!d.rows.length) return alert("لا توجد بيانات"); lpExcel(title, d.headers, d.rows); }}>📊 Excel</button>
+        <button data-lp="print" style={lpBtnS("#eef2ff", "#4338ca")} onClick={() => { const d = get(); if (!d.rows.length) return alert("لا توجد بيانات"); lpPrint(title, d.headers, d.rows); }}>🖨️ طباعة</button>
+        <button data-lp="share" style={lpBtnS("#eef2ff", "#4338ca")} onClick={() => { const d = get(); if (!d.rows.length) return alert("لا توجد بيانات"); lpShareImage(title, d.headers, d.rows); }}>🖼️ مشاركة كصورة</button>
+        {canDelete && <button data-lp="delete" disabled={!count} style={{ ...lpBtnS("#fee2e2", "#dc2626"), opacity: count ? 1 : 0.5 }} onClick={onDelete}>🗑️ {deleteLabel}</button>}
+      </div>
+    </div>
+  );
+};
+
+// ==================== خطة الإجازات: الشاشة ====================
+const LeavePlanScreen = ({ employees, departments, requests, vacationTypes, subs, settingsRows, canEdit, reload, onCreateRequests, onUpdateRequest, onDeleteRequests }: any) => {
+  const [tab, setTab] = React.useState<"view" | "subs" | "settings" | "warn" | "plan">("view");
+  const cfg = React.useMemo(() => lpParseCfg(settingsRows), [settingsRows]);
+  const nameOf = (id: string) => employees.find((e: any) => String(e.id) === String(id))?.name || id;
+  const deptName = (e: any) => departments.find((d: any) => d.id === e.department_id)?.name || "";
+  const [q, setQ] = React.useState(""); const [deptF, setDeptF] = React.useState("all");
+  const [addFor, setAddFor] = React.useState<Record<string, string>>({});
+  const [msg, setMsg] = React.useState("");
+  const todayS = new Date().toISOString().slice(0, 10);
+  const [local, setLocal] = React.useState<LPCfg>(cfg); const [customMax, setCustomMax] = React.useState("");
+  React.useEffect(() => { setLocal(cfg); }, [cfg]);
+  const [pFrom, setPFrom] = React.useState(lpAdd(todayS, 1)); const [pTo, setPTo] = React.useState(lpAdd(todayS, 120)); const [pDays, setPDays] = React.useState(14);
+  const [pDept, setPDept] = React.useState("all"); const [pType, setPType] = React.useState<string>("");
+  const [rows, setRows] = React.useState<any[]>([]); const [busy, setBusy] = React.useState(false);
+  React.useEffect(() => { if (!pType && vacationTypes?.length) setPType(String(vacationTypes[0].id)); }, [vacationTypes]);
+  const existing = React.useMemo(() => { const base = lpItemsFromRequests(requests, vacationTypes); return [...base, ...lpItemsFromEmployees(employees, base, new Date().toISOString().slice(0, 10))]; }, [requests, vacationTypes, employees]);
+  const warnings = React.useMemo(() => lpCheck(existing, subs, cfg, nameOf, employees, todayS), [existing, subs, cfg, employees]);
+  const subsOf = (id: any) => subs.filter((s: any) => String(s.employee_id) === String(id));
+  const card = { background: "white", borderRadius: 20, border: "1px solid #eef0f6", boxShadow: "0 10px 28px rgba(30,41,59,0.06)", padding: 22 } as any;
+  const btn = (bg: string, col = "white") => ({ background: bg, color: col, border: "none", borderRadius: 12, padding: "10px 16px", fontWeight: 800, fontSize: 13, cursor: "pointer", fontFamily: "inherit" } as any);
+  const inp = { padding: "9px 12px", background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 12, fontSize: 13, fontFamily: "inherit" } as any;
+  const th = { border: "1px solid #94a3b8", padding: "12px 8px", backgroundColor: "#4f46e5", color: "white", fontWeight: 900, textAlign: "center" } as any;
+  const td = { border: "1px solid #94a3b8", padding: "10px 8px", color: "#1e293b", textAlign: "center" } as any;
+  const addSub = async (empId: string) => {
+    const sid = addFor[empId]; if (!sid) return;
+    if (subsOf(empId).some((s: any) => String(s.substitute_id) === sid)) return;
+    const { error } = await supabase.from("employee_substitutes").insert([{ employee_id: String(empId), substitute_id: String(sid) }]);
+    if (error) return alert("تعذر إضافة البديل: " + error.message);
+    setAddFor({ ...addFor, [empId]: "" }); reload();
+  };
+  const delSub = async (id: any) => { if (!window.confirm("حذف هذا البديل؟")) return; const { error } = await supabase.from("employee_substitutes").delete().eq("id", id); if (error) return alert("تعذر الحذف: " + error.message); reload(); };
+  const saveSettings = async () => {
+    const pairs: [string, string][] = [["max_work_days", String(local.maxDays)], ["overlap_mode", local.overlap]];
+    for (const [key, value] of pairs) {
+      const ex = (settingsRows || []).find((r: any) => r.key === key);
+      const res = ex ? await supabase.from("leave_plan_settings").update({ value }).eq("key", key) : await supabase.from("leave_plan_settings").insert([{ key, value }]);
+      if (res.error) return alert("تعذر حفظ الإعدادات: " + res.error.message);
+    }
+    setMsg("تم حفظ الإعدادات ✅"); setTimeout(() => setMsg(""), 2500); reload();
+  };
+  const tabBtn = (id: any, label: string, badge?: number) => (
+    <button onClick={() => setTab(id)} style={{ ...btn(tab === id ? "#4f46e5" : "#eef2ff", tab === id ? "white" : "#4338ca"), display: "flex", gap: 8, alignItems: "center" }}>{label}{badge ? <span style={{ background: tab === id ? "rgba(255,255,255,.25)" : "#fee2e2", color: tab === id ? "white" : "#dc2626", borderRadius: 99, padding: "0 8px", fontSize: 11 }}>{badge}</span> : null}</button>
+  );
+  const list = employees.filter((e: any) => (deptF === "all" || String(e.department_id) === deptF) && (!q || String(e.name).includes(q) || String(e.code).includes(q)));
+  const noSubs = employees.filter((e: any) => subsOf(e.id).length === 0).length;
+  // المخطط
+  const propItems = rows.filter(r => r.start && r.days > 0).map(r => ({ key: "p" + r.employee_id, employee_id: r.employee_id, start: r.start, days: Number(r.days) }));
+  const propWarnAll = React.useMemo(() => lpCheck([...existing, ...propItems], subs, cfg, nameOf, employees, todayS), [rows, existing, subs, cfg, employees]);
+  const baseMsgs = new Set(warnings.map(w => w.msg));
+  const propWarn = propWarnAll.filter(w => !baseMsgs.has(w.msg));
+  const runSuggest = () => {
+    const pool = employees.filter((e: any) => pDept === "all" || String(e.department_id) === pDept);
+    const res = lpSuggest({ employees: pool, items: existing, subs, cfg, from: pFrom, to: pTo, daysEach: Number(pDays) || 1, nameOf, today: todayS });
+    setRows(res);
+  };
+  const approvePlan = async () => {
+    const ok = rows.filter(r => r.start && r.days > 0);
+    if (!ok.length) return alert("لا توجد إجازات في الخطة");
+    if (propWarn.length > 0 && !window.confirm(`الخطة فيها ${propWarn.length} تحذير جديد. هل تريد المتابعة؟`)) return;
+    if (!window.confirm(`سيتم إنشاء ${ok.length} طلب إجازة بحالة (معلّق) لتتم الموافقة عليها من شاشة الطلبات. متابعة؟`)) return;
+    setBusy(true); const done = await onCreateRequests(ok.map(r => ({ employee_id: r.employee_id, start_date: r.start, days: Number(r.days), vacation_type_id: pType }))); setBusy(false);
+    if (done) { setRows([]); setTab("warn"); }
+  };
+  // ===== المتابعة =====
+  const [outWeeks, setOutWeeks] = React.useState(8); const [vDept, setVDept] = React.useState("all");
+  const tomorrowS = lpAdd(todayS, 1);
+  const statusRows = React.useMemo(() => employees.filter((e: any) => vDept === "all" || String(e.department_id) === vDept).map((e: any) => {
+    const id = String(e.id); const mine = existing.filter(it => it.employee_id === id);
+    const away = mine.find(it => lpAbsent(it).includes(todayS));
+    const next = mine.filter(it => it.start >= todayS).sort((a, b) => a.start.localeCompare(b.start))[0];
+    if (away) return { e, kind: "away", until: lpBack(away), sort: 9999 };
+    const r = lpReturnBefore(e, mine, tomorrowS);
+    if (!r) return { e, kind: "norec", sort: 99999 };
+    const worked = lpDiff(r, todayS) + 1; const left = cfg.maxDays - worked;
+    return { e, kind: "work", r, worked, left, next, sort: left };
+  }).sort((a: any, b: any) => a.sort - b.sort), [employees, existing, cfg, vDept]);
+  const urgent = statusRows.filter((x: any) => x.kind === "work" && x.left <= LP_NEAR);
+  const stColor = (left: number) => left < 0 ? { bg: "#fef2f2", fg: "#dc2626", label: "تجاوز" } : left <= LP_NEAR ? { bg: "#fffbeb", fg: "#d97706", label: "يقترب" } : { bg: "#ecfdf5", fg: "#059669", label: "تمام" };
+  const outlook = React.useMemo(() => {
+    const totalOf = (dep: string) => employees.filter((e: any) => dep === "all" || String(e.department_id) === dep);
+    const absentSet: Record<string, Set<string>> = {};
+    existing.forEach(it => { const s = (absentSet[it.employee_id] = absentSet[it.employee_id] || new Set()); lpAbsent(it).forEach(d => s.add(d)); });
+    const days = Array.from({ length: outWeeks * 7 }, (_, i) => lpAdd(todayS, i));
+    const calc = (dep: string) => { const emps = totalOf(dep); const perDay = days.map(d => emps.filter((e: any) => !(absentSet[String(e.id)] && absentSet[String(e.id)].has(d))).length); return { total: emps.length, perDay }; };
+    const deps = [{ id: "all", name: "الإجمالي" }, ...departments.map((d: any) => ({ id: String(d.id), name: d.name }))];
+    return { days, rows: deps.map(d => ({ ...d, ...calc(d.id) })).filter(r => r.id === "all" || r.total > 0) };
+  }, [employees, departments, existing, outWeeks]);
+  const heat = (present: number, total: number) => { const p = total ? present / total : 1; return p >= 0.8 ? { bg: "#d1fae5", fg: "#065f46" } : p >= 0.6 ? { bg: "#fef3c7", fg: "#92400e" } : { bg: "#fee2e2", fg: "#991b1b" }; };
+  // ===== تحديد / تعديل / حذف =====
+  const [selV, setSelV] = React.useState<string[]>([]); const [selS, setSelS] = React.useState<string[]>([]); const [selP, setSelP] = React.useState<string[]>([]);
+  const tog = (arr: string[], set: any, id: string) => set(arr.includes(id) ? arr.filter(x => x !== id) : [...arr, id]);
+  const togAll = (arr: string[], set: any, ids: string[]) => set(ids.length > 0 && ids.every(i => arr.includes(i)) ? arr.filter(x => !ids.includes(x)) : Array.from(new Set([...arr, ...ids])));
+  const cbS = { width: 17, height: 17, accentColor: "#4f46e5", cursor: "pointer" } as any;
+  const [edit, setEdit] = React.useState<{ id: string; ctx: "view" | "subs" | "plan" } | null>(null);
+  const [mStart, setMStart] = React.useState(""); const [mDays, setMDays] = React.useState(1); const [mAdd, setMAdd] = React.useState("");
+  const editEmp = edit ? employees.find((e: any) => String(e.id) === edit.id) : null;
+  const upcomingReq = (id: string) => requests.filter((r: any) => String(r.employee_id) === id && (r.status === "pending" || r.status === "approved") && String(r.effective_start_date || r.start_date).slice(0, 10) >= todayS).sort((a: any, b: any) => String(a.start_date).localeCompare(String(b.start_date)))[0];
+  const editReq = edit ? upcomingReq(edit.id) : null;
+  const openEdit = (id: string, ctx: "view" | "subs" | "plan") => {
+    const emp = employees.find((e: any) => String(e.id) === id); const row = rows.find(r => r.employee_id === id); const req = upcomingReq(id);
+    if (ctx !== "plan" && req) { setMStart(String(req.start_date).slice(0, 10)); setMDays(Number(req.days) || 1); }
+    else if (ctx === "plan" && row && row.start) { setMStart(row.start); setMDays(Number(row.days) || 1); }
+    else { const r0 = lpReturnBefore(emp, existing.filter(it => it.employee_id === id), lpAdd(todayS, 3650)); const sug = r0 ? lpAdd(r0, cfg.maxDays + 1) : lpAdd(todayS, 2); setMStart(sug < lpAdd(todayS, 2) ? lpAdd(todayS, 2) : sug); setMDays(Math.max(1, Math.min(Number(pDays) || 14, Math.floor(Number(emp?.balance) || 0) || 1))); }
+    setMAdd(""); setEdit({ id, ctx });
+  };
+  const futurePending = (ids: string[]) => requests.filter((r: any) => ids.includes(String(r.employee_id)) && r.status === "pending" && String(r.effective_start_date || r.start_date).slice(0, 10) >= todayS);
+  const viewData = () => { const src = selV.length ? statusRows.filter((x: any) => selV.includes(String(x.e.id))) : statusRows; return { headers: ["الموظف", "القسم", "آخر عودة", "أيام العمل", "المتبقي للحد", "الحالة", "الإجازة القادمة"], rows: src.map((x: any) => x.kind === "work" ? [x.e.name, deptName(x.e), x.r, x.worked, x.left, stColor(x.left).label, x.next ? `${x.next.start} (${x.next.days} يوم${x.next.pending ? "، معلّقة" : ""})` : "غير مجدولة"] : x.kind === "away" ? [x.e.name, deptName(x.e), "", "", "", "في إجازة", `عودة ${x.until}`] : [x.e.name, deptName(x.e), "", "", "", "لا يوجد تاريخ عودة/تعيين", ""]) }; };
+  const subsData = () => { const src = selS.length ? list.filter((e: any) => selS.includes(String(e.id))) : list; return { headers: ["الموظف", "الكود", "القسم", "البدلاء"], rows: src.map((e: any) => [e.name, e.code, deptName(e), subsOf(e.id).map((s: any) => nameOf(s.substitute_id)).join("، ") || "بدون بديل"]) }; };
+  const planData = () => { const src = selP.length ? rows.filter(r => selP.includes(r.employee_id)) : rows; return { headers: ["الموظف", "القسم", "البدلاء", "آخر عودة", "بداية الإجازة", "الأيام", "العودة", "أيام العمل قبل النزول", "ملاحظة"], rows: src.map(r => { const emp = employees.find((e: any) => String(e.id) === r.employee_id); return [emp?.name, emp ? deptName(emp) : "", subsOf(r.employee_id).map((s: any) => nameOf(s.substitute_id)).join("، ") || "بدون", r.r || "", r.start || "", r.start ? r.days : "", r.start ? lpAdd(r.start, Number(r.days) || 0) : "", r.start && r.r ? lpDiff(r.r, r.start) - 1 : "", r.note || ""]; }) }; };
+  const deleteViewSel = async () => {
+    const pend = futurePending(selV);
+    if (!pend.length) return alert("لا توجد طلبات إجازة معلّقة مجدولة للموظفين المحددين. الإجازات المعتمدة لا تُحذف من هنا.");
+    if (!window.confirm(`سيتم حذف ${pend.length} طلب إجازة معلّق قادم للموظفين المحددين:\n- ${pend.slice(0, 12).map((r: any) => `${nameOf(r.employee_id)} (${String(r.start_date).slice(0, 10)}, ${r.days} يوم)`).join("\n- ")}\n\nالإجازات المعتمدة لن تتأثر. هل تريد المتابعة؟`)) return;
+    if (await onDeleteRequests(pend.map((r: any) => r.id))) setSelV([]);
+  };
+  const deleteSubsSel = async () => {
+    const n = subs.filter((s: any) => selS.includes(String(s.employee_id))).length;
+    if (!n) return alert("لا توجد بدائل للموظفين المحددين");
+    if (!window.confirm(`سيتم حذف ${n} بديل لـ ${selS.length} موظف. هل تريد المتابعة؟`)) return;
+    const { error } = await supabase.from("employee_substitutes").delete().in("employee_id", selS);
+    if (error) return alert("تعذر الحذف: " + error.message);
+    setSelS([]); reload();
+  };
+  const deletePlanSel = () => {
+    if (!window.confirm(`حذف ${selP.length} صف من الخطة المقترحة؟ (لن يتأثر أي طلب موجود)`)) return;
+    setRows(rows.filter(r => !selP.includes(r.employee_id))); setSelP([]);
+  };
+  const missing = subs === null;
+  return (
+    <div style={{ display: "grid", gap: 18 }}>
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+        {tabBtn("view", "المتابعة")}{tabBtn("warn", "التحذيرات", warnings.length)}{tabBtn("subs", "البدلاء")}{tabBtn("settings", "الإعدادات")}{tabBtn("plan", "المخطط التلقائي")}
+        <span style={{ marginRight: "auto", fontSize: 12, color: "#64748b", fontWeight: 800 }}>الحد: {cfg.maxDays} يوم عمل متواصل · التداخل: {cfg.overlap === "all" ? "كل البدلاء" : "أي بديل"}</span>
+      </div>
+      {tab === "view" && (
+        <div style={{ display: "grid", gap: 16 }}>
+          <div style={card}>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 6 }}>
+              <h3 style={{ margin: 0, fontWeight: 900, color: "#1e293b" }}>أيام العمل المتواصلة لكل موظف</h3>
+              <select style={{ ...inp, marginRight: "auto" }} value={vDept} onChange={e => setVDept(e.target.value)}><option value="all">كل الأقسام</option>{departments.map((d: any) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}</select>
+            </div>
+            <p style={{ margin: "0 0 12px", fontSize: 12, color: "#94a3b8", fontWeight: 700 }}>الأقرب للحد (أو المتجاوز) في الأول. الحد {cfg.maxDays} يوم، والأصفر = باقي {LP_NEAR} أيام أو أقل. للمتابعة فقط، لا يمنع أي إجراء. {urgent.length > 0 ? `${urgent.length} موظف يحتاجون إجازة قريبًا.` : "لا أحد قريب من الحد."}</p>
+            <LPBar count={selV.length} total={statusRows.length} data={viewData} title="متابعة أيام العمل" canDelete={canEdit} deleteLabel="حذف الإجازات المعلّقة للمحدد" onDelete={deleteViewSel} />
+            <div style={{ overflowX: "auto", maxHeight: 520, overflowY: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", border: "2px solid #94a3b8", fontSize: 13, backgroundColor: "#fff" }}>
+                <thead><tr><th style={{ ...th, width: 40 }}><input type="checkbox" style={cbS} checked={statusRows.length > 0 && statusRows.every((x: any) => selV.includes(String(x.e.id)))} onChange={() => togAll(selV, setSelV, statusRows.map((x: any) => String(x.e.id)))} /></th><th style={th}>الموظف</th><th style={th}>القسم</th><th style={th}>آخر عودة</th><th style={th}>أيام العمل</th><th style={th}>المتبقي للحد</th><th style={th}>الحالة</th><th style={th}>الإجازة القادمة</th>{canEdit && <th style={th}>تعديل</th>}</tr></thead>
+                <tbody>{statusRows.map((x: any, i: number) => {
+                  const c = x.kind === "work" ? stColor(x.left) : null;
+                  return (<tr key={x.e.id} style={{ background: i % 2 ? "#fafafa" : "white" }}>
+                    <td style={td}><input type="checkbox" style={cbS} checked={selV.includes(String(x.e.id))} onChange={() => tog(selV, setSelV, String(x.e.id))} /></td>
+                    <td style={{ ...td, fontWeight: 800 }}>{x.e.name}</td><td style={td}>{deptName(x.e) || "-"}</td>
+                    {x.kind === "work" ? (<>
+                      <td style={{ ...td, fontSize: 12 }}>{x.r}</td>
+                      <td style={{ ...td, fontWeight: 900 }}>{x.worked}</td>
+                      <td style={{ ...td, fontWeight: 900, color: c!.fg }}>{x.left >= 0 ? x.left : "+" + (-x.left)}</td>
+                      <td style={td}><span style={{ background: c!.bg, color: c!.fg, borderRadius: 99, padding: "3px 12px", fontWeight: 900, fontSize: 12 }}>{c!.label}</span></td>
+                      <td style={{ ...td, fontSize: 12 }}>{x.next ? `${x.next.start} (${x.next.days} يوم${x.next.pending ? "، معلّقة" : ""})` : <span style={{ color: "#94a3b8" }}>غير مجدولة</span>}</td>
+                    </>) : x.kind === "away" ? (<><td style={td}>-</td><td style={td}>-</td><td style={td}>-</td><td style={td}><span style={{ background: "#eef2ff", color: "#4338ca", borderRadius: 99, padding: "3px 12px", fontWeight: 900, fontSize: 12 }}>في إجازة</span></td><td style={{ ...td, fontSize: 12 }}>عودة {x.until}</td></>)
+                    : (<><td style={td} colSpan={5}><span style={{ color: "#94a3b8", fontSize: 12, fontWeight: 700 }}>لا يوجد تاريخ عودة أو تعيين</span></td></>)}
+                    {canEdit && <td style={td}><button data-lp="edit" title="تعديل" style={{ background: "#eef2ff", border: "none", borderRadius: 10, padding: "6px 10px", cursor: "pointer", fontSize: 14 }} onClick={() => openEdit(String(x.e.id), "view")}>✏️</button></td>}
+                  </tr>);
+                })}</tbody>
+              </table>
+            </div>
+          </div>
+          <div style={card}>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 6 }}>
+              <h3 style={{ margin: 0, fontWeight: 900, color: "#1e293b" }}>قوة العمل القادمة (الموجودون / الإجمالي)</h3>
+              <div style={{ marginRight: "auto", display: "flex", gap: 6 }}>{[4, 8, 12].map(n => <button key={n} onClick={() => setOutWeeks(n)} style={btn(outWeeks === n ? "#4f46e5" : "#eef2ff", outWeeks === n ? "white" : "#4338ca")}>{n} أسابيع</button>)}</div>
+            </div>
+            <p style={{ margin: "0 0 12px", fontSize: 12, color: "#94a3b8", fontWeight: 700 }}>كل خلية = أقل عدد موجودين في أي يوم من الأسبوع. من الإجازات المعتمدة والمعلّقة. أخضر 80% فأكثر، أصفر 60%، أحمر أقل.</p>
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", border: "2px solid #94a3b8", fontSize: 12, backgroundColor: "#fff" }}>
+                <thead><tr><th style={th}>القسم</th>{Array.from({ length: outWeeks }, (_, w) => <th key={w} style={{ ...th, fontSize: 11, padding: "10px 4px" }}>{lpAdd(todayS, w * 7).slice(5)}</th>)}</tr></thead>
+                <tbody>{outlook.rows.map((r: any) => (<tr key={r.id}>
+                  <td style={{ ...td, fontWeight: 900, whiteSpace: "nowrap" }}>{r.name}<div style={{ fontSize: 10, color: "#94a3b8" }}>{r.total} موظف</div></td>
+                  {Array.from({ length: outWeeks }, (_, w) => { const m = Math.min(...r.perDay.slice(w * 7, w * 7 + 7)); const h = heat(m, r.total); return <td key={w} style={{ ...td, background: h.bg, color: h.fg, fontWeight: 900, padding: "8px 2px" }}>{m}/{r.total}</td>; })}
+                </tr>))}</tbody>
+              </table>
+            </div>
+            <div style={{ marginTop: 16, fontWeight: 900, fontSize: 13, color: "#1e293b" }}>الإجمالي يوميًا (أول 28 يوم)</div>
+            <div style={{ display: "flex", gap: 3, alignItems: "flex-end", height: 90, marginTop: 8, direction: "ltr" }}>
+              {outlook.rows[0].perDay.slice(0, 28).map((n: number, i: number) => { const h = heat(n, outlook.rows[0].total); const tot = outlook.rows[0].total || 1; return <div key={i} title={`${lpAdd(todayS, i)}: ${n}/${tot}`} style={{ flex: 1, height: Math.max(4, (n / tot) * 86), background: h.fg, opacity: 0.75, borderRadius: "4px 4px 0 0" }} />; })}
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, color: "#94a3b8", fontWeight: 700, direction: "ltr", marginTop: 2 }}><span>{todayS.slice(5)}</span><span>{lpAdd(todayS, 27).slice(5)}</span></div>
+          </div>
+        </div>)}
+      {tab === "warn" && (
+        <div style={card}>
+          <h3 style={{ margin: "0 0 4px", fontWeight: 900, color: "#1e293b" }}>تحذيرات الخطة الحالية</h3>
+          <p style={{ margin: "0 0 14px", fontSize: 12, color: "#94a3b8", fontWeight: 700 }}>أيام العمل تُحسب من تاريخ العودة (كل الأيام)، ويوم السفر قبل الإجازة لا يُحسب عمل ولا غياب. {noSubs > 0 && `${noSubs} موظف بدون بديل (لا يتم فحص التداخل لهم).`}</p>
+          {warnings.length === 0 && <div style={{ textAlign: "center", padding: 30, color: "#059669", fontWeight: 800 }}>✓ لا توجد مخالفات</div>}
+          <div style={{ display: "grid", gap: 8 }}>
+            {warnings.map((w, i) => (
+              <div key={i} style={{ display: "flex", gap: 10, alignItems: "center", background: w.type === "limit" || w.type === "due" ? "#fffbeb" : "#fef2f2", border: `1px solid ${w.type === "limit" || w.type === "due" ? "#fde68a" : "#fecaca"}`, borderRadius: 14, padding: "10px 14px", fontSize: 13, fontWeight: 700, color: w.type === "limit" || w.type === "due" ? "#92400e" : "#991b1b" }}>
+                <span style={{ fontWeight: 900 }}>{w.type === "limit" ? "⏱ تجاوز الحد" : w.type === "over" ? "⏱ تجاوز الآن" : w.type === "due" ? "⏳ يقترب الحد" : w.type === "nocover" ? "⚠ بدون بديل" : "⚠ تداخل"}</span><span>{w.msg}</span>
+              </div>))}
+          </div>
+        </div>)}
+      {tab === "subs" && (
+        <div style={card}>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
+            <input style={{ ...inp, flex: 1, minWidth: 200 }} placeholder="ابحث بالاسم أو الكود..." value={q} onChange={e => setQ(e.target.value)} />
+            <select style={inp} value={deptF} onChange={e => setDeptF(e.target.value)}><option value="all">كل الأقسام</option>{departments.map((d: any) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}</select>
+            <span style={{ alignSelf: "center", fontSize: 12, fontWeight: 800, color: noSubs ? "#dc2626" : "#059669" }}>{noSubs} بدون بديل</span>
+          </div>
+          <LPBar count={selS.length} total={list.length} data={subsData} title="البدلاء" canDelete={canEdit} deleteLabel="حذف بدائل المحدد" onDelete={deleteSubsSel} />
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", border: "2px solid #94a3b8", fontSize: 13, backgroundColor: "#fff" }}>
+              <thead><tr><th style={{ ...th, width: 40 }}><input type="checkbox" style={cbS} checked={list.length > 0 && list.every((e: any) => selS.includes(String(e.id)))} onChange={() => togAll(selS, setSelS, list.map((e: any) => String(e.id)))} /></th><th style={th}>الموظف</th><th style={th}>القسم</th><th style={th}>البدلاء</th>{canEdit && <th style={th}>إضافة بديل</th>}{canEdit && <th style={th}>تعديل</th>}</tr></thead>
+              <tbody>{list.map((e: any, i: number) => {
+                const mine = subsOf(e.id);
+                return (<tr key={e.id} style={{ background: i % 2 ? "#fafafa" : "white" }}>
+                  <td style={td}><input type="checkbox" style={cbS} checked={selS.includes(String(e.id))} onChange={() => tog(selS, setSelS, String(e.id))} /></td>
+                  <td style={{ ...td, fontWeight: 800 }}>{e.name}<div style={{ fontSize: 10, color: "#94a3b8" }}>#{e.code}</div></td>
+                  <td style={td}>{deptName(e) || "-"}</td>
+                  <td style={td}>{mine.length === 0 ? <span style={{ color: "#dc2626", fontWeight: 800, fontSize: 12 }}>بدون بديل</span> : <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "center" }}>{mine.map((s: any) => <span key={s.id} style={{ background: "#eef2ff", color: "#4338ca", borderRadius: 99, padding: "3px 10px", fontSize: 12, fontWeight: 800, display: "inline-flex", gap: 6 }}>{nameOf(s.substitute_id)}{canEdit && <b style={{ cursor: "pointer", color: "#e11d48" }} onClick={() => delSub(s.id)}>✕</b>}</span>)}</div>}</td>
+                  {canEdit && <td style={td}><div style={{ display: "flex", gap: 6, justifyContent: "center" }}>
+                    <select style={{ ...inp, padding: "6px 8px", maxWidth: 170 }} value={addFor[String(e.id)] || ""} onChange={ev => setAddFor({ ...addFor, [String(e.id)]: ev.target.value })}>
+                      <option value="">اختر بديل...</option>
+                      {employees.filter((x: any) => x.id !== e.id && !mine.some((s: any) => String(s.substitute_id) === String(x.id))).sort((a: any, b: any) => (a.department_id === e.department_id ? 0 : 1) - (b.department_id === e.department_id ? 0 : 1)).map((x: any) => <option key={x.id} value={String(x.id)}>{x.name}{x.department_id === e.department_id ? " ·" : ""}</option>)}
+                    </select>
+                    <button style={{ ...btn("#4f46e5"), padding: "6px 12px" }} onClick={() => addSub(String(e.id))}>＋</button></div></td>}
+                  {canEdit && <td style={td}><button data-lp="edit" title="تعديل" style={{ background: "#eef2ff", border: "none", borderRadius: 10, padding: "6px 10px", cursor: "pointer", fontSize: 14 }} onClick={() => openEdit(String(e.id), "subs")}>✏️</button></td>}
+                </tr>);
+              })}</tbody>
+            </table>
+          </div>
+        </div>)}
+      {tab === "settings" && (
+        <div style={{ ...card, display: "grid", gap: 18, maxWidth: 760 }}>
+          <div>
+            <div style={{ fontWeight: 900, marginBottom: 8 }}>الحد الأقصى لأيام العمل المتواصلة (من تاريخ العودة حتى النزول)</div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              {[20, 25].map(n => <button key={n} disabled={!canEdit} onClick={() => setLocal({ ...local, maxDays: n })} style={btn(local.maxDays === n ? "#4f46e5" : "#eef2ff", local.maxDays === n ? "white" : "#4338ca")}>{n} يوم</button>)}
+              <input disabled={!canEdit} style={{ ...inp, width: 110 }} type="number" min={1} placeholder="رقم آخر" value={customMax} onChange={e => { setCustomMax(e.target.value); if (Number(e.target.value) > 0) setLocal({ ...local, maxDays: Number(e.target.value) }); }} />
+            </div>
+          </div>
+          <div>
+            <div style={{ fontWeight: 900, marginBottom: 8 }}>تحذير التداخل مع البدلاء</div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button disabled={!canEdit} onClick={() => setLocal({ ...local, overlap: "all" })} style={btn(local.overlap === "all" ? "#4f46e5" : "#eef2ff", local.overlap === "all" ? "white" : "#4338ca")}>لما كل البدلاء في إجازة مع الموظف</button>
+              <button disabled={!canEdit} onClick={() => setLocal({ ...local, overlap: "any" })} style={btn(local.overlap === "any" ? "#4f46e5" : "#eef2ff", local.overlap === "any" ? "white" : "#4338ca")}>لما أي بديل في إجازة معه</button>
+            </div>
+          </div>
+          <div style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 14, padding: "12px 16px", fontSize: 12, fontWeight: 700, color: "#475569", lineHeight: 1.9 }}>طريقة الحساب: الموظف يحتسب أيام عمله من تاريخ عودته (كل الأيام بدون ويك إند أو عطلات). آخر يوم عمل، ثم يوم سفر، وتبدأ الإجازة بعده، وتاريخ العودة هو اليوم التالي لآخر يوم إجازة. أيام العمل المتواصلة قبل النزول يجب ألا تزيد عن الحد. يوم السفر ليس عمل ولا غياب.</div>
+          {canEdit ? <div style={{ display: "flex", gap: 12, alignItems: "center" }}><button style={btn("#059669")} onClick={saveSettings}>حفظ الإعدادات</button>{msg && <span style={{ color: "#059669", fontWeight: 800, fontSize: 13 }}>{msg}</span>}</div> : <div style={{ color: "#94a3b8", fontSize: 12, fontWeight: 700 }}>التعديل متاح للمالك والأدمن فقط.</div>}
+        </div>)}
+      {tab === "plan" && (
+        <div style={{ display: "grid", gap: 16 }}>
+          <div style={{ ...card, display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+            <label style={{ fontSize: 12, fontWeight: 800 }}>من<br /><input style={inp} type="date" value={pFrom} onChange={e => setPFrom(e.target.value)} /></label>
+            <label style={{ fontSize: 12, fontWeight: 800 }}>إلى<br /><input style={inp} type="date" value={pTo} onChange={e => setPTo(e.target.value)} /></label>
+            <label style={{ fontSize: 12, fontWeight: 800 }}>أقصى أيام إجازة (تقل حسب الرصيد)<br /><input style={{ ...inp, width: 90 }} type="number" min={1} value={pDays} onChange={e => setPDays(Number(e.target.value))} /></label>
+            <label style={{ fontSize: 12, fontWeight: 800 }}>القسم<br /><select style={inp} value={pDept} onChange={e => setPDept(e.target.value)}><option value="all">كل الأقسام</option>{departments.map((d: any) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}</select></label>
+            <label style={{ fontSize: 12, fontWeight: 800 }}>نوع الإجازة<br /><select style={inp} value={pType} onChange={e => setPType(e.target.value)}>{vacationTypes.map((t: any) => <option key={t.id} value={String(t.id)}>{t.name}</option>)}</select></label>
+            <button style={btn("linear-gradient(135deg,#4f46e5,#7c3aed)")} onClick={runSuggest}>✨ اقترح خطة</button>
+          </div>
+          {rows.length > 0 && (
+            <div style={card}>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
+                <div><b style={{ color: "#1e293b" }}>الخطة المقترحة ({rows.filter(r => r.start).length} من {rows.length})</b><div style={{ fontSize: 12, fontWeight: 700, color: propWarn.length > 0 ? "#dc2626" : "#059669" }}>{propWarn.length > 0 ? `⚠ ${propWarn.length} تحذير جديد بعد تعديلاتك` : "✓ لا توجد مخالفات جديدة"}</div></div>
+                {canEdit && <button style={btn("#059669")} disabled={busy} onClick={approvePlan}>{busy ? "..." : "اعتماد الخطة (إنشاء طلبات معلّقة)"}</button>}
+              </div>
+              <LPBar count={selP.length} total={rows.length} data={planData} title="خطة الإجازات المقترحة" canDelete={canEdit} deleteLabel="حذف المحدد من الخطة" onDelete={deletePlanSel} />
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", border: "2px solid #94a3b8", fontSize: 13, backgroundColor: "#fff" }}>
+                  <thead><tr><th style={{ ...th, width: 40 }}><input type="checkbox" style={cbS} checked={rows.length > 0 && rows.every(r => selP.includes(r.employee_id))} onChange={() => togAll(selP, setSelP, rows.map(r => r.employee_id))} /></th><th style={th}>الموظف</th><th style={th}>القسم</th><th style={th}>البدلاء</th><th style={th}>آخر عودة</th><th style={th}>بداية الإجازة</th><th style={th}>الأيام</th><th style={th}>العودة</th><th style={th}>أيام العمل قبل النزول</th><th style={th}>ملاحظة</th>{canEdit && <th style={th}>تعديل</th>}</tr></thead>
+                  <tbody>{rows.map((r, i) => {
+                    const emp = employees.find((e: any) => String(e.id) === r.employee_id); const wd = r.start && r.r ? lpDiff(r.r, r.start) - 1 : 0;
+                    const mine = propWarn.filter(w => w.employee_id === r.employee_id || w.msg.includes(nameOf(r.employee_id)));
+                    return (<tr key={r.employee_id} style={{ background: mine.length > 0 ? "#fef2f2" : i % 2 ? "#fafafa" : "white" }}>
+                      <td style={td}><input type="checkbox" style={cbS} checked={selP.includes(r.employee_id)} onChange={() => tog(selP, setSelP, r.employee_id)} /></td>
+                      <td style={{ ...td, fontWeight: 800 }}>{emp?.name}</td><td style={td}>{emp ? deptName(emp) : ""}</td>
+                      <td style={{ ...td, fontSize: 12 }}>{subsOf(r.employee_id).map((s: any) => nameOf(s.substitute_id)).join("، ") || <span style={{ color: "#dc2626" }}>بدون</span>}</td>
+                      <td style={{ ...td, fontSize: 12 }}>{r.r || "-"}</td>
+                      <td style={td}><input style={{ ...inp, padding: "5px 8px" }} type="date" disabled={!canEdit} value={r.start} onChange={e => setRows(rows.map((x, j) => j === i ? { ...x, start: e.target.value } : x))} /></td>
+                      <td style={td}><input style={{ ...inp, padding: "5px 8px", width: 70 }} type="number" min={1} disabled={!canEdit} value={r.days} onChange={e => setRows(rows.map((x, j) => j === i ? { ...x, days: Number(e.target.value) } : x))} /></td>
+                      <td style={{ ...td, fontSize: 12 }}>{r.start ? lpAdd(r.start, Number(r.days) || 0) : "-"}</td>
+                      <td style={{ ...td, fontWeight: 900, color: wd > cfg.maxDays ? "#dc2626" : "#059669" }}>{r.start ? wd : "-"}</td>
+                      <td style={{ ...td, fontSize: 12, color: r.start ? "#64748b" : "#dc2626", fontWeight: 700 }}>{r.note || (r.start ? "✓" : "")}</td>
+                      {canEdit && <td style={td}><button data-lp="edit" title="تعديل" style={{ background: "#eef2ff", border: "none", borderRadius: 10, padding: "6px 10px", cursor: "pointer", fontSize: 14 }} onClick={() => openEdit(r.employee_id, "plan")}>✏️</button></td>}
+                    </tr>);
+                  })}</tbody>
+                </table>
+              </div>
+              {propWarn.length > 0 && <div style={{ marginTop: 12, display: "grid", gap: 6 }}>{propWarn.slice(0, 30).map((w, i) => <div key={i} style={{ fontSize: 12, fontWeight: 700, color: "#991b1b", background: "#fef2f2", borderRadius: 10, padding: "6px 12px" }}>{w.msg}</div>)}</div>}
+            </div>)}
+        </div>)}
+      {edit && editEmp && (
+        <div data-lp="modal" style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.55)", zIndex: 9999, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={() => setEdit(null)}>
+          <div style={{ background: "white", borderRadius: 24, padding: 24, width: "100%", maxWidth: 560, maxHeight: "90vh", overflowY: "auto", boxShadow: "0 25px 60px rgba(0,0,0,.3)" }} onClick={e => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+              <h3 style={{ margin: 0, fontWeight: 900, color: "#1e293b" }}>✏️ تعديل: {editEmp.name}</h3>
+              <button onClick={() => setEdit(null)} style={{ background: "#f1f5f9", border: "none", borderRadius: 10, padding: "6px 12px", cursor: "pointer", fontWeight: 900 }}>✕</button>
+            </div>
+            <div style={{ fontWeight: 900, fontSize: 13, marginBottom: 8 }}>البدلاء</div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 8 }}>
+              {subsOf(editEmp.id).length === 0 && <span style={{ color: "#dc2626", fontWeight: 800, fontSize: 12 }}>بدون بديل</span>}
+              {subsOf(editEmp.id).map((s: any) => <span key={s.id} style={{ background: "#eef2ff", color: "#4338ca", borderRadius: 99, padding: "4px 12px", fontSize: 12, fontWeight: 800, display: "inline-flex", gap: 6, alignItems: "center" }}>{nameOf(s.substitute_id)}<button title="حذف البديل" onClick={() => delSub(s.id)} style={{ background: "none", border: "none", color: "#dc2626", cursor: "pointer", fontWeight: 900 }}>✕</button></span>)}
+            </div>
+            <div style={{ display: "flex", gap: 6, marginBottom: 18 }}>
+              <select data-lp="m-sub" style={{ ...inp, flex: 1 }} value={mAdd} onChange={e => setMAdd(e.target.value)}>
+                <option value="">اختر بديل...</option>
+                {employees.filter((x: any) => x.id !== editEmp.id && !subsOf(editEmp.id).some((s: any) => String(s.substitute_id) === String(x.id))).sort((a: any, b: any) => (a.department_id === editEmp.department_id ? 0 : 1) - (b.department_id === editEmp.department_id ? 0 : 1)).map((x: any) => <option key={x.id} value={String(x.id)}>{x.name}</option>)}
+              </select>
+              <button data-lp="m-subadd" style={btn("#4f46e5")} onClick={async () => { if (!mAdd) return; const { error } = await supabase.from("employee_substitutes").insert([{ employee_id: String(editEmp.id), substitute_id: String(mAdd) }]); if (error) return alert("تعذر إضافة البديل: " + error.message); setMAdd(""); reload(); }}>＋ إضافة</button>
+            </div>
+            <div style={{ fontWeight: 900, fontSize: 13, marginBottom: 8 }}>{edit.ctx === "plan" ? "إجازة الخطة المقترحة" : "الإجازة القادمة"}</div>
+            {edit.ctx !== "plan" && editReq && editReq.status === "approved" ? (
+              <div style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 14, padding: "12px 16px", fontSize: 12, fontWeight: 700, color: "#475569" }}>إجازة معتمدة من {String(editReq.start_date).slice(0, 10)} لمدة {editReq.days} يوم. تعديل المعتمدة يتم من شاشة الطلبات.</div>
+            ) : (
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
+                <label style={{ fontSize: 12, fontWeight: 800 }}>بداية الإجازة<br /><input data-lp="m-start" style={inp} type="date" value={mStart} onChange={e => { setMStart(e.target.value); if (edit.ctx === "plan") setRows(rows.map(x => x.employee_id === edit.id ? { ...x, start: e.target.value } : x)); }} /></label>
+                <label style={{ fontSize: 12, fontWeight: 800 }}>الأيام (الرصيد {Math.floor(Number(editEmp.balance) || 0)})<br /><input data-lp="m-days" style={{ ...inp, width: 90 }} type="number" min={1} value={mDays} onChange={e => { setMDays(Number(e.target.value)); if (edit.ctx === "plan") setRows(rows.map(x => x.employee_id === edit.id ? { ...x, days: Number(e.target.value) } : x)); }} /></label>
+                {edit.ctx !== "plan" && (editReq
+                  ? <button data-lp="m-save" style={btn("#059669")} onClick={async () => { if (await onUpdateRequest(editReq.id, { start_date: mStart, days: Number(mDays) })) setEdit(null); }}>💾 حفظ التعديل</button>
+                  : <button data-lp="m-create" style={btn("#059669")} onClick={async () => { if (await onCreateRequests([{ employee_id: String(editEmp.id), start_date: mStart, days: Number(mDays), vacation_type_id: pType || String(vacationTypes?.[0]?.id || "") }])) setEdit(null); }}>إنشاء طلب إجازة معلّق</button>)}
+              </div>
+            )}
+            {(() => { const r0 = lpReturnBefore(editEmp, existing.filter(it => it.employee_id === String(editEmp.id)), mStart || lpAdd(todayS, 1)); return r0 && mStart ? <div style={{ marginTop: 10, fontSize: 12, fontWeight: 800, color: lpDiff(r0, mStart) - 1 > cfg.maxDays ? "#dc2626" : "#059669" }}>أيام العمل قبل النزول: {lpDiff(r0, mStart) - 1} (الحد {cfg.maxDays}، للعلم فقط) · العودة بعد الإجازة: {lpAdd(mStart, Number(mDays) || 0)}</div> : null; })()}
+          </div>
+        </div>)}
+    </div>
+  );
+};
+
 const DailyFollowupPanel = ({ isOwner, employees, requests, departments, vacationTypes = [], dueReturns, onTab }: any) => {
   if (!isOwner) return null;
   const todayKey = getLocalISODate();
@@ -1377,6 +1974,8 @@ const VacationManagementSystem = () => {
   const [changePinForm, setChangePinForm] = useState({ oldPin: "", newPin: "", confirmPin: "" });
   const [changePinLoading, setChangePinLoading] = useState(false);
   const [showAddEmp, setShowAddEmp] = useState(false);
+  const [planSubs, setPlanSubs] = useState<any[]>([]);
+  const [planSettings, setPlanSettings] = useState<any[]>([]);
   const [editingEmp, setEditingEmp] = useState<any>(null);
   const [editingVac, setEditingVac] = useState<any>(null);
   const [showImportModal, setShowImportModal] = useState(false);
@@ -1730,19 +2329,74 @@ const VacationManagementSystem = () => {
     } catch { return ""; }
   };
 
-  // ========== RESTORE SESSION ==========
+  // ========== RESTORE SESSION (تحقق من السيرفر، مش من localStorage) ==========
   useEffect(() => {
-    try {
-      const savedUser = localStorage.getItem("vms_currentUser");
-      const savedView = localStorage.getItem("vms_currentView");
-      if (savedUser && savedView && savedView !== "login") {
-        setCurrentUser(JSON.parse(savedUser));
-        setCurrentView(savedView);
-      }
-    } catch (e) {
-      localStorage.removeItem("vms_currentUser");
-      localStorage.removeItem("vms_currentView");
-    }
+    const tok = getToken();
+    if (!tok) return;
+    let cancelled = false;
+    (async () => {
+      const { data, error }: any = await rawSupabase.rpc("app_whoami", { p_token: tok });
+      if (cancelled) return;
+      if (error || !data) { secureLogout(); return; }
+      setCurrentUser(data);
+      setCurrentView(data.role === "employee" ? "employee" : "admin");
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  // انتهاء الجلسة + تسجيل خروج تلقائي بعد 20 دقيقة خمول
+  useEffect(() => {
+    onSessionExpired = () => {
+      setCurrentUser(null);
+      setCurrentView("login");
+      alert("انتهت الجلسة، سجّل الدخول من جديد 🔒");
+    };
+    return () => { onSessionExpired = null; };
+  }, []);
+  useEffect(() => {
+    if (!currentUser) return;
+    const IDLE_MS = 20 * 60 * 1000;
+    let timer: any;
+    const reset = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        secureLogout();
+        setCurrentUser(null);
+        setCurrentView("login");
+        alert("تم تسجيل الخروج تلقائيًا بسبب عدم النشاط 🔒");
+      }, IDLE_MS);
+    };
+    const evts = ["mousemove", "keydown", "click", "touchstart", "scroll"];
+    evts.forEach(e => window.addEventListener(e, reset, { passive: true }));
+    reset();
+    return () => { clearTimeout(timer); evts.forEach(e => window.removeEventListener(e, reset)); };
+  }, [currentUser]);
+
+  // شريط انقطاع الإنترنت + تحسينات واجهة عامة
+  useEffect(() => {
+    const style = document.createElement("style");
+    style.textContent = `
+      html { scroll-behavior: smooth; }
+      button, a, select, input, textarea { transition: box-shadow .15s ease, transform .1s ease, background-color .15s ease, border-color .15s ease; }
+      button:not(:disabled):active { transform: scale(.98); }
+      button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible { outline: 3px solid rgba(79,70,229,.45); outline-offset: 2px; }
+      input:focus, select:focus, textarea:focus { border-color: #6366f1 !important; box-shadow: 0 0 0 3px rgba(99,102,241,.15); }
+      button:disabled { cursor: not-allowed; opacity: .65; }
+      ::-webkit-scrollbar { width: 10px; height: 10px; }
+      ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
+      ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+      @media (prefers-reduced-motion: reduce) { * { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; } }
+      #vms-offline-bar { position: fixed; top: 0; left: 0; right: 0; z-index: 100000; background: #dc2626; color: #fff; text-align: center; padding: 8px; font: 800 13px Arial, sans-serif; direction: rtl; }
+    `;
+    document.head.appendChild(style);
+    const bar = document.createElement("div");
+    bar.id = "vms-offline-bar";
+    bar.textContent = "⚠️ لا يوجد اتصال بالإنترنت، التغييرات مش هتتحفظ لحد ما يرجع الاتصال";
+    const sync = () => { if (navigator.onLine) bar.remove(); else document.body.appendChild(bar); };
+    window.addEventListener("online", sync);
+    window.addEventListener("offline", sync);
+    sync();
+    return () => { window.removeEventListener("online", sync); window.removeEventListener("offline", sync); bar.remove(); style.remove(); };
   }, []);
 
   // ========== FETCH DATA ==========
@@ -1821,8 +2475,49 @@ const VacationManagementSystem = () => {
     return due.sort((a, b) => String(a.return_date).localeCompare(String(b.return_date)));
   };
 
+  const loadPlanData = useCallback(async () => {
+    if (!getToken()) return;
+    try {
+      const { data: sb } = await supabase.from("employee_substitutes").select("*");
+      const { data: st } = await supabase.from("leave_plan_settings").select("*");
+      setPlanSubs(sb || []); setPlanSettings(st || []);
+    } catch { /* الجداول لسه ما اتعملتش (شغّل leave_plan_migration.sql) */ }
+  }, []);
+  useEffect(() => { if (currentUser && currentUser.role !== "employee") loadPlanData(); }, [currentUser?.id, currentUser?.role, activeTab]);
+  const planCfg = useMemo(() => lpParseCfg(planSettings), [planSettings]);
+  const createPlanRequests = async (list: any[]) => {
+    if (!requirePermission("requests", "can_create")) return false;
+    const payload = list.map(r => { const emp = employees.find((e: any) => String(e.id) === String(r.employee_id)); return { employee_id: emp?.id ?? r.employee_id, employee_name: emp?.name || "", start_date: r.start_date, days: r.days, vacation_type_id: r.vacation_type_id, notes: "من خطة الإجازات", status: "pending" }; });
+    const { error } = await supabase.from("vacation_requests").insert(payload);
+    if (error) { alert("تعذر إنشاء الطلبات: " + error.message); return false; }
+    await logAction("leave_plan_create", "vacation_requests", null, null, { count: payload.length });
+    await fetchData(); showSuccess(`تم إنشاء ${payload.length} طلب معلّق من الخطة ✅`);
+    return true;
+  };
+  const updatePlanRequest = async (id: any, patch: any) => {
+    if (!requirePermission("requests", "can_edit")) return false;
+    const old = requests.find(r => String(r.id) === String(id));
+    if (!old || old.status !== "pending") { alert("يمكن تعديل الطلبات المعلّقة فقط من هنا"); return false; }
+    if (!patch.start_date || !(Number(patch.days) >= 1)) { alert("أدخل تاريخ بداية وعدد أيام صحيح"); return false; }
+    const { error } = await supabase.from("vacation_requests").update({ start_date: patch.start_date, days: Number(patch.days) }).eq("id", id);
+    if (error) { alert("تعذر التعديل: " + error.message); return false; }
+    await logAction("leave_plan_edit", "vacation_requests", id, old, patch);
+    await fetchData(); showSuccess("تم تعديل الطلب المعلّق ✅");
+    return true;
+  };
+  const deletePlanRequests = async (ids: any[]) => {
+    if (!requirePermission("requests", "can_delete")) return false;
+    const rows = requests.filter(r => ids.map(String).includes(String(r.id)) && r.status === "pending");
+    if (!rows.length) return false;
+    const { error } = await supabase.from("vacation_requests").delete().in("id", rows.map(r => r.id));
+    if (error) { alert("تعذر الحذف: " + error.message); return false; }
+    await logAction("leave_plan_delete", "vacation_requests", null, null, { count: rows.length });
+    await fetchData(); showSuccess(`تم حذف ${rows.length} طلب معلّق ✅`);
+    return true;
+  };
   const fetchData = useCallback(async () => {
     // تحديث البيانات في الخلفية بدون إخفاء الصفحة (عشان مكان السكرول والحقول المفتوحة ميضيعوش)
+    if (!getToken()) { setLoading(false); return; }
     if (!hasLoadedRef.current) setLoading(true);
     try {
       const [
@@ -1857,13 +2552,13 @@ const VacationManagementSystem = () => {
 
       if (currentUser && currentView === "employee") {
         const userNotifs = reqs?.filter(
-          r => r.employee_id === currentUser.id && r.admin_notes && r.status !== "pending"
+          (r: any) => r.employee_id === currentUser.id && r.admin_notes && r.status !== "pending"
         ) || [];
         setNotifications(userNotifs);
       }
 
       if (currentView === "admin") {
-        const pendingReqs = reqs?.filter(r =>
+        const pendingReqs = reqs?.filter((r: any) =>
           r.status === "pending" || r.status === "dept_approved"
         ) || [];
         setNotifications(pendingReqs);
@@ -2022,7 +2717,7 @@ const VacationManagementSystem = () => {
     }
     setResetPinLoading(true);
     try {
-      const hashedResetPin = await hashPin(resetPinValue);
+      const hashedResetPin = resetPinValue; // السيرفر بيعمل bcrypt
       const { error } = await supabase
         .from("employees")
         .update({ pin: hashedResetPin })
@@ -2183,128 +2878,44 @@ const VacationManagementSystem = () => {
     setEmpPinInput("");
     setLoginTab(nextTab);
   };
+  const completeLogin = async (token: string, user: any, view: string) => {
+    setToken(token);
+    setCurrentUser(user);
+    setCurrentView(view);
+    try { localStorage.setItem("vms_currentView", view); } catch {}
+    try {
+      await supabase.from("audit_log").insert([{
+        user_id: user.id || null, user_name: user.name || "النظام",
+        action: "login", table_name: user.role === "employee" ? "employees" : "users",
+        record_id: user.id || null, old_data: null, new_data: { role: user.role },
+      }]);
+    } catch {}
+  };
+  const loginErrorMessage = (error: any) => {
+    const m = String(error?.message || "");
+    if (m.includes("locked")) return "تم قفل الدخول مؤقتًا بسبب محاولات كثيرة خاطئة. حاول بعد 15 دقيقة ⏳";
+    if (m.includes("no_pin")) return "لم يتم تعيين رقم PIN لهذا الحساب. يرجى التواصل مع الإدارة ❌";
+    return "تعذر تسجيل الدخول، تأكد من الاتصال وحاول مرة أخرى ❌";
+  };
   const handleLogin = async () => {
-    // 1️⃣ Owner
-    if (loginData.email === ADMIN_EMAIL && loginData.password === process.env.REACT_APP_OWNER_PASSWORD) {
-      const ownerUser = { role: "owner", name: "محمد جمال" };
-      setCurrentUser(ownerUser);
-      setCurrentView("admin");
-      localStorage.setItem("vms_currentUser", JSON.stringify(ownerUser));
-      localStorage.setItem("vms_currentView", "admin");
-      await logAction("login", "users", null, null, { role: "owner" });
+    // الأدمن / الأونر / مدير القسم: التحقق بالكامل على السيرفر
+    if (loginData.email && loginData.password) {
+      const { data, error } = await rawSupabase.rpc("app_login", { p_mode: "staff", p_id: loginData.email.trim(), p_secret: loginData.password });
+      if (error) { alert(loginErrorMessage(error)); return; }
+      if (data?.token) { await completeLogin(data.token, data.user, "admin"); return; }
+    }
+    // موظف بالكود + PIN
+    if (empCodeInput.trim()) {
+      if (!/^\d{4,6}$/.test(empPinInput)) {
+        alert("أدخل رقم PIN صحيح (4 أرقام) ❌");
+        return;
+      }
+      const { data, error } = await rawSupabase.rpc("app_login", { p_mode: "employee", p_id: empCodeInput.trim(), p_secret: empPinInput });
+      if (error) { alert(loginErrorMessage(error)); return; }
+      if (data?.token) { await completeLogin(data.token, data.user, "employee"); return; }
+      alert("الكود أو PIN غير صحيح ❌");
       return;
     }
-
-    // 2️⃣ أدمن
-    if (loginData.email && loginData.password) {
-      const hashedInput = await hashPassword(loginData.password);
-      const { data: admin } = await supabase.rpc("verify_admin_login", {
-        p_email: loginData.email.trim(),
-        p_password_hash: hashedInput,
-      });
-      if (admin) {
-        const adminUser = {
-          role: "admin",
-          id: admin.id,
-          name: admin.name,
-          email: admin.email,
-        };
-        setCurrentUser(adminUser);
-        setCurrentView("admin");
-        localStorage.setItem("vms_currentUser", JSON.stringify(adminUser));
-        localStorage.setItem("vms_currentView", "admin");
-        await logAction("login", "users", admin.id, null, { role: "admin" });
-        return;
-      }
-    }
-
-    // 3️⃣ مدير قسم
-    if (loginData.email && loginData.password) {
-      const hashedPw2 = await hashPassword(loginData.password);
-      // جرّب SHA256 أولاً (الكلمات المخزنة بشكل آمن)
-      let { data: mgr } = await supabase
-        .from("department_managers")
-        .select("*, departments(name)")
-        .eq("email", loginData.email.trim())
-        .eq("password", hashedPw2)
-        .single();
-      // fallback: plain text (حسابات قديمة لم تُهاش بعد)
-      if (!mgr) {
-        const { data: mgrPlain } = await supabase
-          .from("department_managers")
-          .select("*, departments(name)")
-          .eq("email", loginData.email.trim())
-          .eq("password", loginData.password)
-          .single();
-        if (mgrPlain) {
-          mgr = mgrPlain;
-          // auto-upgrade: احفظ الكلمة مهاشة
-          await supabase.from("department_managers").update({ password: hashedPw2 }).eq("id", mgrPlain.id);
-        }
-      }
-      if (mgr) {
-        // Parse multiple department ids if stored
-        let deptIds: string[] = [];
-        if (mgr.department_ids) {
-          try {
-            const parsed = typeof mgr.department_ids === "string"
-              ? JSON.parse(mgr.department_ids)
-              : mgr.department_ids;
-            if (Array.isArray(parsed)) deptIds = parsed.map(String);
-          } catch {}
-        }
-        if (deptIds.length === 0 && mgr.department_id) deptIds = [String(mgr.department_id)];
-
-        const mgrUser = {
-          role: "dept_manager",
-          id: mgr.id,
-          name: mgr.name,
-          email: mgr.email,
-          dept_id: mgr.department_id,
-          dept_ids: deptIds,
-          dept_name: mgr.departments?.name || "",
-        };
-        setCurrentUser(mgrUser);
-        setCurrentView("admin");
-        localStorage.setItem("vms_currentUser", JSON.stringify(mgrUser));
-        localStorage.setItem("vms_currentView", "admin");
-        await logAction("login", "department_managers", mgr.id, null, { role: "dept_manager" });
-        return;
-      }
-    }
-
-    // 4️⃣ موظف بالكود + PIN
-    if (empCodeInput.trim()) {
-      if (!/^\d{4}$/.test(empPinInput)) {
-        alert("أدخل رقم PIN المكون من 4 أرقام ❌");
-        return;
-      }
-      const { data: emp } = await supabase.from("employees").select("*").eq("code", empCodeInput.trim()).single();
-      if (emp) {
-        if (!emp.pin) {
-          alert("لم يتم تعيين رقم PIN لهذا الحساب. يرجى التواصل مع الإدارة ❌");
-          return;
-        }
-        const pinValid = await verifyPin(empPinInput, emp.pin);
-        if (!pinValid) {
-          alert("الكود أو PIN غير صحيح ❌");
-          return;
-        }
-        if (!emp.pin.startsWith(PBKDF2_PREFIX)) {
-          const upgraded = await hashPin(empPinInput);
-          await supabase.from("employees").update({ pin: upgraded }).eq("id", emp.id);
-        }
-        const { pin: _pin, ...empWithoutPin } = emp;
-        const empUser = { ...empWithoutPin, role: "employee" };
-        setCurrentUser(empUser);
-        setCurrentView("employee");
-        localStorage.setItem("vms_currentUser", JSON.stringify(empUser));
-        localStorage.setItem("vms_currentView", "employee");
-        await logAction("login", "employees", emp.id);
-        return;
-      }
-    }
-
     alert("بيانات الدخول غير صحيحة ❌");
   };
 
@@ -2318,21 +2929,10 @@ const VacationManagementSystem = () => {
     if (newPin !== confirmPin) { alert("PIN الجديد وتأكيده غير متطابقين ❌"); return; }
     if (newPin === oldPin) { alert("PIN الجديد يجب أن يختلف عن القديم ❌"); return; }
     setChangePinLoading(true);
-    const { data: emp } = await supabase.from("employees").select("pin").eq("id", currentUser.id).single();
-    if (!emp?.pin) {
-      alert("لم يتم تعيين رقم PIN لهذا الحساب. يرجى التواصل مع الإدارة ❌");
-      setChangePinLoading(false);
-      return;
-    }
-    const oldPinValid = await verifyPin(oldPin, emp.pin);
-    if (!oldPinValid) {
-      alert("PIN الحالي غير صحيح ❌");
-      setChangePinLoading(false);
-      return;
-    }
-    const hashedNewPin = await hashPin(newPin);
-    const { error } = await supabase.from("employees").update({ pin: hashedNewPin }).eq("id", currentUser.id);
+    const { data: pinOk, error } = await rawSupabase.rpc("app_change_pin", { p_token: getToken(), p_old: oldPin, p_new: newPin });
     setChangePinLoading(false);
+    if (!error && !pinOk) { alert("PIN الحالي غير صحيح ❌"); return; }
+    if (error && String(error.message).includes("locked")) { alert("محاولات كثيرة خاطئة. حاول بعد 15 دقيقة ⏳"); return; }
     if (error) { alert("حدث خطأ أثناء التحديث ❌"); return; }
     setShowChangePinModal(false);
     setChangePinForm({ oldPin: "", newPin: "", confirmPin: "" });
@@ -2792,6 +3392,22 @@ const VacationManagementSystem = () => {
 
     if (action === "approved") {
       if (!emp) return;
+      try {
+        // تنبيه فقط (لا يمنع): الإجازة قد تكون لظرف طارئ
+        const todayP = new Date().toISOString().slice(0, 10);
+        const startS = String(currentRequest.effective_start_date || currentRequest.start_date).slice(0, 10);
+        const baseItems = lpItemsFromRequests(requests, vacationTypes);
+        const others = [...baseItems, ...lpItemsFromEmployees(employees, baseItems, todayP)].filter(it => it.key !== "r" + id);
+        const nameOfEmp = (eid: string) => employees.find((e: any) => String(e.id) === String(eid))?.name || eid;
+        const scope = [emp];
+        const subsAll = planSubs;
+        const involved = new Set<string>([String(employee_id), ...subsAll.filter((s: any) => String(s.employee_id) === String(employee_id)).map((s: any) => String(s.substitute_id)), ...subsAll.filter((s: any) => String(s.substitute_id) === String(employee_id)).map((s: any) => String(s.employee_id))]);
+        const empsForCheck = employees.filter((e: any) => involved.has(String(e.id)));
+        const before = lpCheck(others, subsAll, planCfg, nameOfEmp, empsForCheck, todayP).map(w => w.msg);
+        const mine: LPItem = { key: "r" + id, employee_id: String(employee_id), start: startS, days: Number(days) };
+        const after = lpCheck([...others, mine], subsAll, planCfg, nameOfEmp, empsForCheck, todayP).filter(w => !before.includes(w.msg) && w.type !== "over" && w.type !== "due");
+        if (after.length > 0 && !window.confirm("تنبيه من خطة الإجازات (للعلم فقط، تقدر تكمل):\n- " + after.map(w => w.msg).join("\n- ") + "\n\nهل تريد الموافقة؟")) return;
+      } catch (planErr) { console.warn("leave plan check", planErr); }
       const approvedVacationType = vacationTypes.find(vt => String(vt.id) === String(currentRequest.vacation_type_id));
       const isRestDay = isRestVacationType(approvedVacationType);
       const isMissionDay = isMissionVacationType(approvedVacationType);
@@ -2824,19 +3440,22 @@ const VacationManagementSystem = () => {
       // الطلب المقبول مستقبلاً لا يغيّر حالة الموظف قبل أول يوم فعلي.
       if (!isRestDay && !isMissionDay && todayStr >= effectiveStart) empUpdatePayload.status = "إجازة";
       else if (!isRestDay && !isMissionDay && emp.status !== "إجازة") empUpdatePayload.status = "عمل";
-      const { error: empUpdateError } = await supabase.from("employees").update(empUpdatePayload).eq("id", emp.id);
-      if (empUpdateError) {
-        alert("تعذر تحديث رصيد وحالة الموظف قبل اعتماد الطلب: " + empUpdateError.message);
-        return;
-      }
-      const { error } = await supabase.from("vacation_requests").update({
+      // 1) نحجز الطلب أولاً بشرط إنه لسه معلّق (ذرّي على السيرفر) عشان الضغط المزدوج أو أدمنين مع بعض ما يخصموش الرصيد مرتين
+      const { data: claimed, error: claimError } = await supabase.from("vacation_requests").update({
         status: "approved", admin_notes: adminNotes || null,
         effective_start_date: effectiveStart,
         owner_approved_by: approvedBy, owner_approved_at: new Date().toISOString(),
-      }).eq("id", id);
-      if (error) {
-        await supabase.from("employees").update({ balance: emp.balance, status: emp.status, leave_start_date: emp.leave_start_date || null, return_date: emp.return_date || null }).eq("id", emp.id);
-        alert("تعذر اعتماد الطلب وتمت إعادة بيانات الموظف كما كانت: " + error.message);
+      }).eq("id", id).in("status", ["pending", "dept_approved"]);
+      if (claimError) { alert("تعذر اعتماد الطلب: " + claimError.message); return; }
+      if (!claimed || claimed.length === 0) {
+        alert("تمت معالجة هذا الطلب بالفعل من مستخدم آخر ❌");
+        setShowApprovalModal(false); fetchData(); return;
+      }
+      // 2) نحدّث الموظف، ولو فشل نرجّع الطلب معلّق
+      const { error: empUpdateError } = await supabase.from("employees").update(empUpdatePayload).eq("id", emp.id);
+      if (empUpdateError) {
+        await supabase.from("vacation_requests").update({ status: "pending", admin_notes: null, owner_approved_by: null, owner_approved_at: null }).eq("id", id);
+        alert("تعذر تحديث رصيد وحالة الموظف، تم إرجاع الطلب كمعلّق: " + empUpdateError.message);
         return;
       }
       if (emp.email) {
@@ -2892,7 +3511,8 @@ const VacationManagementSystem = () => {
     if (!window.confirm("حذف هذا السجل من القائمة فقط؟\n⚠️ لن يتأثر رصيد الموظف أو حالته.")) return;
     const req = requests.find(r => r.id === id);
     // الحذف من السجل فقط - لا تعديل على رصيد الموظف أو حالته
-    await supabase.from("vacation_requests").delete().eq("id", id);
+    const { error: delErr } = await supabase.from("vacation_requests").delete().eq("id", id);
+    if (delErr) { alert("تعذر الحذف: " + delErr.message); return; }
     await logAction("delete", "vacation_requests", id, req);
     fetchData();
     showSuccess("✅ تم حذف السجل.\nملاحظة: رصيد الموظف وحالته لم يتغيرا.");
@@ -3754,6 +4374,15 @@ const VacationManagementSystem = () => {
     const oldData = { ...req };
     const { error } = await supabase.from("vacation_requests").update({ start_date:newStartDate, effective_start_date:newStartDate }).eq("id", requestId);
     if (error) return alert("تعذر نقل الإجازة: " + error.message);
+    // مزامنة بيانات الموظف (تاريخ البداية والعودة) لو الإجازة دي هي الحالية
+    try {
+      const movedEmp = employees.find(e => String(e.id) === String(req.employee_id));
+      const oldStart = req.effective_start_date || req.start_date;
+      if (movedEmp && movedEmp.leave_start_date === oldStart) {
+        const { back: newBack } = getCalculatedDates(newStartDate, req.days);
+        await supabase.from("employees").update({ leave_start_date: newStartDate, return_date: newBack }).eq("id", movedEmp.id);
+      }
+    } catch (syncErr) { console.warn("calendar sync", syncErr); }
     await logAction("calendar_move", "vacation_requests", requestId, oldData, { start_date:newStartDate, effective_start_date:newStartDate });
     fetchData();
   };
@@ -4125,7 +4754,7 @@ const VacationManagementSystem = () => {
     try {
       const { data: existingRows, error: existingError } = await supabase.from("attendance_records").select("*").eq("attendance_date", today);
       if (existingError) throw existingError;
-      const existingByEmployee = new Map((existingRows || []).map(row => [String(row.employee_id), row]));
+      const existingByEmployee = new Map<string, any>((existingRows || []).map((row: any) => [String(row.employee_id), row]));
       const allowedEmployees = currentUser.role === "dept_manager" ? employees.filter(employee => myDeptIds.includes(String(employee.department_id))) : employees;
       const payloads = allowedEmployees.flatMap(employee => {
         const existing = existingByEmployee.get(String(employee.id));
@@ -4730,6 +5359,7 @@ const VacationManagementSystem = () => {
               { id: "employees",   label: "الموظفين",        icon: Users,           ownerOnly: false, managerAllowed: true  },
               { id: "requests",    label: "الطلبات",         icon: Clock,           ownerOnly: false, managerAllowed: true  },
               { id: "calendar",    label: "التقويم",          icon: Calendar,        ownerOnly: false, managerAllowed: false },
+              { id: "leave_plan",  label: "خطة الإجازات",    icon: CalendarDays,    ownerOnly: false, managerAllowed: true  },
               { id: "reports",     label: "التقارير",         icon: BarChart3,       ownerOnly: false, managerAllowed: false },
               { id: "branches",    label: "الفروع والمواقع", icon: Building2,       ownerOnly: true,  managerAllowed: false },
               { id: "departments", label: "الأقسام",          icon: Building2,       ownerOnly: true,  managerAllowed: false },
@@ -4789,7 +5419,7 @@ const VacationManagementSystem = () => {
             }}>
               <Smartphone size={17}/><span>تثبيت التطبيق 📱</span>
             </button>
-            <button onClick={() => { localStorage.removeItem("vms_currentUser"); localStorage.removeItem("vms_currentView"); setCurrentView("login"); setCurrentUser(null); clearLoginFields("employee"); }} style={{
+            <button onClick={() => { secureLogout(); localStorage.removeItem("vms_currentView"); setCurrentView("login"); setCurrentUser(null); clearLoginFields("employee"); }} style={{
               width:"100%", display:"flex", alignItems:"center", gap:"10px",
               padding:"10px 12px", borderRadius:"10px", border:"1px solid rgba(239,68,68,0.2)",
               background:"rgba(239,68,68,0.05)", color:"#f87171", cursor:"pointer",
@@ -4897,6 +5527,19 @@ const VacationManagementSystem = () => {
                       </div>
                     );
                   })()}
+                  {!isDeptMgr && stats.pendingRequests > 0 && (
+                    <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", gap:"12px", flexWrap:"wrap", background:"linear-gradient(135deg, #fffbeb, #fef3c7)", border:"1px solid #fde68a", borderRadius:"18px", padding:"14px 20px" }}>
+                      <div style={{ display:"flex", alignItems:"center", gap:"10px", color:"#92400e", fontWeight:"800", fontSize:"14px" }}>
+                        <Clock size={20} /> يوجد {stats.pendingRequests} طلب إجازة في انتظار قرارك
+                      </div>
+                      <button onClick={() => setActiveTab("requests")} style={{ background:"#d97706", color:"white", border:"none", borderRadius:"12px", padding:"9px 18px", fontWeight:"800", fontSize:"13px", cursor:"pointer" }}>مراجعة الطلبات</button>
+                    </div>
+                  )}
+                  {!isDeptMgr && (
+                    <DashboardPlus employees={employees} requests={requests} vacationTypes={vacationTypes} departments={departments} getStatus={getEmployeeStatus}
+                      onNewEmp={() => { setActiveTab("employees"); setShowAddEmp(true); }} onDirect={() => setShowDirectVacModal(true)}
+                      onExport={() => exportToExcel(employees, "قائمة_الموظفين")} onGo={(t: string) => setActiveTab(t)} />
+                  )}
                   {/* ===== لوحة المتابعة اليومية الاحترافية ===== */}
                                       <DailyFollowupPanel
                     isOwner={isOwner} employees={employees} requests={requests} departments={departments} vacationTypes={vacationTypes}
@@ -5252,12 +5895,12 @@ const VacationManagementSystem = () => {
 
                   <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit, minmax(200px, 1fr))", gap:"16px" }}>
                     {[
-                      { label:"إجمالي الموظفين", value: stats.totalEmployees, icon: Users, grad:["#3b82f6","#2563eb"], text:"#1e293b" },
-                      { label:"طلبات معلقة", value: stats.pendingRequests, icon: Clock, grad:["#f59e0b","#d97706"], text:"#d97706" },
-                      { label:"في إجازة الآن", value: stats.onVacationNow, icon: CheckCircle, grad:["#10b981","#059669"], text:"#059669" },
-                      { label:"متوسط الرصيد", value: stats.avgBalance, icon: TrendingUp, grad:["#a855f7","#9333ea"], text:"#9333ea" },
+                      { label:"إجمالي الموظفين", value: stats.totalEmployees, icon: Users, grad:["#3b82f6","#2563eb"], text:"#1e293b", tab:"employees" },
+                      { label:"طلبات معلقة", value: stats.pendingRequests, icon: Clock, grad:["#f59e0b","#d97706"], text:"#d97706", tab:"requests" },
+                      { label:"في إجازة الآن", value: stats.onVacationNow, icon: CheckCircle, grad:["#10b981","#059669"], text:"#059669", tab:"active_vacations" },
+                      { label:"متوسط الرصيد", value: stats.avgBalance, icon: TrendingUp, grad:["#a855f7","#9333ea"], text:"#9333ea", tab:"employees" },
                     ].map((card) => (
-                      <div key={card.label} className="owner-stat-card" style={{
+                      <div key={card.label} className="owner-stat-card" title="اضغط للعرض" onClick={() => setActiveTab((card as any).tab)} style={{ cursor:"pointer",
                         background:"white", borderRadius:"20px", padding:"22px",
                         border:"1px solid #eef0f6", boxShadow:"0 10px 28px rgba(30, 41, 59, 0.06)",
                         display:"flex", alignItems:"center", gap:"16px",
@@ -5885,6 +6528,14 @@ const VacationManagementSystem = () => {
                 <div style={{ width:"100%", boxSizing:"border-box" }} className="space-y-6">
                   <h2 className="text-2xl font-black">التقويم الشهري</h2>
                   {renderCalendar()}
+                </div>
+              )}
+
+              {activeTab === "leave_plan" && (
+                <div style={{ width:"100%", boxSizing:"border-box" }} className="space-y-6">
+                  <h2 className="text-2xl font-black">خطة الإجازات</h2>
+                  <LeavePlanScreen employees={scopedEmployees} departments={departments} requests={scopedRequests} vacationTypes={vacationTypes}
+                    subs={planSubs} settingsRows={planSettings} canEdit={isOwner} reload={loadPlanData} onCreateRequests={createPlanRequests} onUpdateRequest={updatePlanRequest} onDeleteRequests={deletePlanRequests} />
                 </div>
               )}
 
@@ -6590,12 +7241,12 @@ const VacationManagementSystem = () => {
                               </tr>
                             </thead>
                             <tbody>
-                              {filtered.map(row => {
+                              {filtered.map((row, actIdx) => {
                                 const { emp, lastReq, dept, vacType, back, end, daysLeft, daysElapsed, source, isRestDay, isMissionDay } = row;
                                 return (
-                                  <tr key={row.selectionId} style={{ borderBottom:"1px solid #f1f5f9" }}
-                                    onMouseEnter={e => (e.currentTarget.style.background="#f8fafc")}
-                                    onMouseLeave={e => (e.currentTarget.style.background="white")}>
+                                  <tr key={row.selectionId} style={{ borderBottom:"1px solid #f1f5f9", background: actIdx % 2 === 0 ? "white" : "#fafafa", transition:"background 0.15s" }}
+                                    onMouseEnter={e => (e.currentTarget.style.background="#f0f4ff")}
+                                    onMouseLeave={e => (e.currentTarget.style.background = actIdx % 2 === 0 ? "white" : "#fafafa")}>
                                     <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", textAlign:"center" }}>
                                       <input type="checkbox" checked={selectedPrintIds.has(row.selectionId)} 
                                         onChange={(e) => {
@@ -7180,13 +7831,15 @@ const VacationManagementSystem = () => {
                         </tr>
                       </thead>
                       <tbody>
-                        {filteredRequests.map(req => {
+                        {filteredRequests.map((req, logIdx) => {
                           const { back } = getCalculatedDates(req.start_date, req.days);
                           const vacType = vacationTypes.find(vt => vt.id === req.vacation_type_id);
                           const today = new Date().toISOString().split("T")[0];
                           const isOnVacation = req.status === "approved" && req.start_date <= today && back > today;
                           return (
-                            <tr key={req.id} style={{ border:"1px solid #cbd5e1", backgroundColor:"#ffffff" }} className="hover:bg-slate-50">
+                            <tr key={req.id} style={{ borderBottom:"1px solid #f1f5f9", background: logIdx % 2 === 0 ? "white" : "#fafafa", transition:"background 0.15s" }}
+                              onMouseEnter={e => (e.currentTarget.style.background = "#f0f4ff")}
+                              onMouseLeave={e => (e.currentTarget.style.background = logIdx % 2 === 0 ? "white" : "#fafafa")}>
                               <td className="p-4 text-center" style={{ border:"1px solid #94a3b8", padding:"10px 8px" }}><input type="checkbox" checked={selectedRequestIds.includes(String(req.id))} onChange={() => toggleRequestSelection(String(req.id))} style={{ width:"18px", height:"18px", cursor:"pointer" }} /></td>
                               <td className="p-4" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                 <button onClick={() => { const e=employees.find(em=>em.id===req.employee_id); setEmpInfoTarget({...e, req}); setShowEmpInfoModal(true); }}
@@ -7196,10 +7849,10 @@ const VacationManagementSystem = () => {
                                 </button>
                               </td>
                               <td className="p-4" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{vacType && <span className="px-2 py-1 rounded-full text-xs font-bold" style={{ backgroundColor: vacType.color+'20', color: vacType.color }}>{vacType.name}</span>}{req.is_extension && <span className="mr-1 px-2 py-1 rounded-full text-xs font-bold" style={{ background: "#ede9fe", color: "#7c3aed" }}>🔗 امتداد</span>}</td>
-                              <td className="p-4 text-center">{formatDate(req.start_date)}</td>
-                              <td className="p-4 text-center font-bold">{req.days}</td>
-                              <td className="p-4 text-center text-indigo-600 font-bold">{formatDate(back)}</td>
-                              <td className="p-4 text-center">
+                              <td className="p-4 text-center" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{formatDate(req.start_date)}</td>
+                              <td className="p-4 text-center font-bold" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{req.days}</td>
+                              <td className="p-4 text-center text-indigo-600 font-bold" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{formatDate(back)}</td>
+                              <td className="p-4 text-center" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                 {(() => {
                                   const emp = employees.find(e => e.id === req.employee_id);
                                   const holidayDates = publicHolidays.map(h => h.date);
@@ -7207,14 +7860,14 @@ const VacationManagementSystem = () => {
                                   return days > 0 ? <span className="font-bold text-amber-600">{days}</span> : <span style={{ color:"#94a3b8" }}>-</span>;
                                 })()}
                               </td>
-                              <td className="p-4 text-center">
+                              <td className="p-4 text-center" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                 {req.actual_return_date ? (
                                   <span className="text-green-600 font-bold">{formatDate(req.actual_return_date)}</span>
                                 ) : isOnVacation ? (
                                   <button onClick={() => openReturnModal(req)} className="text-blue-600 hover:underline font-bold">تسجيل العودة</button>
                                 ) : "-"}
                               </td>
-                              <td className="p-4 text-center">
+                              <td className="p-4 text-center" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                 <span className={`px-3 py-1 rounded-full text-xs font-bold ${
                                   req.status === "approved" ? "bg-emerald-100 text-emerald-700" :
                                   req.status === "rejected" ? "bg-red-100 text-red-700" :
@@ -7227,8 +7880,8 @@ const VacationManagementSystem = () => {
                                    "⏳ معلق"}
                                 </span>
                               </td>
-                              <td className="p-4 text-center">{req.admin_notes && <button className="text-blue-600" title={req.admin_notes}><MessageSquare size={16} /></button>}</td>
-                              <td className="p-4 text-center">
+                              <td className="p-4 text-center" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{req.admin_notes && <button className="text-blue-600" title={req.admin_notes}><MessageSquare size={16} /></button>}</td>
+                              <td className="p-4 text-center" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                 {!req.actual_return_date && back > today && (
                                   <div className="flex justify-center gap-1">
                                     <button onClick={() => setEditingVac(req)} className="text-blue-500 hover:bg-blue-50 p-2 rounded-xl"><Edit3 size={16} /></button>
@@ -7684,7 +8337,7 @@ const VacationManagementSystem = () => {
                     const rows = sel.map((r,i) => {
                       const vt = vacationTypes.find(v => v.id === r.vacation_type_id);
                       const { end } = getCalculatedDates(r.start_date, r.days);
-                      return "<tr style=\"background:" + (i%2?"#f9fafb":"white") + "\"><td>" + (i+1) + "</td><td>" + r.employee_name + "</td><td>" + (vt?.name||"-") + "</td><td>" + formatDate(r.start_date) + "</td><td>" + r.days + "</td><td>" + formatDate(end) + "</td></tr>";
+                      return "<tr style=\"background:" + (i%2?"#f9fafb":"white") + "\"><td>" + (i+1) + "</td><td>" + esc(r.employee_name) + "</td><td>" + esc(vt?.name||"-") + "</td><td>" + formatDate(r.start_date) + "</td><td>" + r.days + "</td><td>" + formatDate(end) + "</td></tr>";
                     }).join("");
                     const html = "<html dir=\"rtl\"><head><title>تقرير الإجازات</title><style>*{font-family:Arial,sans-serif}body{padding:30px}h2{color:#1e1b4b;border-bottom:3px solid #4f46e5;padding-bottom:10px}table{width:100%;border-collapse:collapse;margin-top:20px}th{background:#4f46e5;color:white;padding:12px;text-align:right}td{padding:10px;border-bottom:1px solid #e5e7eb;text-align:right}.meta{color:#6b7280;font-size:13px;margin-bottom:20px}</style></head><body><h2>📋 تقرير الإجازات المقبولة</h2><div class=\"meta\">الفترة: " + (printFrom||"الكل") + " — " + (printTo||"الكل") + " | عدد الطلبات: " + sel.length + "</div><table><thead><tr><th>#</th><th>الموظف</th><th>نوع الإجازة</th><th>تاريخ البداية</th><th>المدة</th><th>نهاية الإجازة</th></tr></thead><tbody>" + rows + "</tbody></table></body></html>";
                     printHTMLContent(html);
@@ -7698,7 +8351,7 @@ const VacationManagementSystem = () => {
                     const rows = sel.map((r,i) => {
                       const vt = vacationTypes.find(v => v.id === r.vacation_type_id);
                       const { end } = getCalculatedDates(r.start_date, r.days);
-                      return "<tr style=\"background:" + (i%2?"#f9fafb":"white") + "\"><td>" + (i+1) + "</td><td>" + r.employee_name + "</td><td>" + (vt?.name||"-") + "</td><td>" + formatDate(r.start_date) + "</td><td>" + r.days + "</td><td>" + formatDate(end) + "</td></tr>";
+                      return "<tr style=\"background:" + (i%2?"#f9fafb":"white") + "\"><td>" + (i+1) + "</td><td>" + esc(r.employee_name) + "</td><td>" + esc(vt?.name||"-") + "</td><td>" + formatDate(r.start_date) + "</td><td>" + r.days + "</td><td>" + formatDate(end) + "</td></tr>";
                     }).join("");
                     const html = "<html dir=\"rtl\"><head><title>تقرير الإجازات</title><style>*{font-family:Arial,sans-serif}body{padding:30px}h2{color:#1e1b4b;border-bottom:3px solid #4f46e5;padding-bottom:10px}table{width:100%;border-collapse:collapse;margin-top:20px}th{background:#4f46e5;color:white;padding:12px;text-align:right}td{padding:10px;border-bottom:1px solid #e5e7eb;text-align:right}.meta{color:#6b7280;font-size:13px;margin-bottom:20px}</style></head><body><h2>📋 تقرير الإجازات المقبولة</h2><div class=\"meta\">الفترة: " + (printFrom||"الكل") + " — " + (printTo||"الكل") + " | عدد الطلبات: " + sel.length + "</div><table><thead><tr><th>#</th><th>الموظف</th><th>نوع الإجازة</th><th>تاريخ البداية</th><th>المدة</th><th>نهاية الإجازة</th></tr></thead><tbody>" + rows + "</tbody></table></body></html>";
                     await exportHTMLToPDF(buildOfficialReportHTML("التقرير التنفيذي للإجازات", html), `تقرير-الإجازات-${new Date().toISOString().split("T")[0]}`);
@@ -7713,7 +8366,7 @@ const VacationManagementSystem = () => {
                       const vt = vacationTypes.find((v:any) => v.id === r.vacation_type_id);
                       const { end } = getCalculatedDates(r.start_date, r.days);
                       const bg = i%2 ? "#f8fafc" : "white";
-                      return `<tr style="background:${bg}"><td style="padding:10px 14px;font-weight:800;color:#1e293b;border-bottom:1px solid #f1f5f9">${i+1}</td><td style="padding:10px 14px;font-weight:700;color:#1e293b;border-bottom:1px solid #f1f5f9">${r.employee_name}</td><td style="padding:10px 14px;color:#4f46e5;font-weight:700;border-bottom:1px solid #f1f5f9">${(vt as any)?.name||"-"}</td><td style="padding:10px 14px;color:#374151;border-bottom:1px solid #f1f5f9">${formatDate(r.start_date)}</td><td style="padding:10px 14px;color:#374151;border-bottom:1px solid #f1f5f9">${formatDate(end)}</td><td style="padding:10px 14px;font-weight:900;color:#059669;border-bottom:1px solid #f1f5f9">${r.days} يوم</td></tr>`;
+                      return `<tr style="background:${bg}"><td style="padding:10px 14px;font-weight:800;color:#1e293b;border-bottom:1px solid #f1f5f9">${i+1}</td><td style="padding:10px 14px;font-weight:700;color:#1e293b;border-bottom:1px solid #f1f5f9">${esc(r.employee_name)}</td><td style="padding:10px 14px;color:#4f46e5;font-weight:700;border-bottom:1px solid #f1f5f9">${esc((vt as any)?.name||"-")}</td><td style="padding:10px 14px;color:#374151;border-bottom:1px solid #f1f5f9">${formatDate(r.start_date)}</td><td style="padding:10px 14px;color:#374151;border-bottom:1px solid #f1f5f9">${formatDate(end)}</td><td style="padding:10px 14px;font-weight:900;color:#059669;border-bottom:1px solid #f1f5f9">${r.days} يوم</td></tr>`;
                     }).join("");
                     const html = `<div style="font-family:Arial,sans-serif;direction:rtl;background:white;padding:28px;min-width:640px"><div style="display:flex;align-items:center;gap:12px;margin-bottom:18px;padding-bottom:14px;border-bottom:3px solid #4f46e5"><div style="background:linear-gradient(135deg,#4f46e5,#7c3aed);padding:10px 18px;border-radius:10px;color:white;font-weight:900;font-size:17px">📋 تقرير الإجازات المقبولة</div><div style="color:#64748b;font-size:12px">${printFrom||"الكل"} ← ${printTo||"الكل"} | ${sel.length} طلب</div></div><table style="width:100%;border-collapse:collapse;font-size:13px"><thead><tr style="background:linear-gradient(135deg,#4f46e5,#7c3aed);color:white"><th style="padding:10px 14px;text-align:right">#</th><th style="padding:10px 14px;text-align:right">الموظف</th><th style="padding:10px 14px;text-align:right">نوع الإجازة</th><th style="padding:10px 14px;text-align:right">تاريخ البداية</th><th style="padding:10px 14px;text-align:right">نهاية الإجازة</th><th style="padding:10px 14px;text-align:right">الأيام</th></tr></thead><tbody>${rows}</tbody></table><div style="margin-top:14px;font-size:11px;color:#94a3b8;text-align:center">تم الإنشاء: ${new Date().toLocaleDateString("ar-EG")}</div></div>`;
                     try {
@@ -8249,7 +8902,7 @@ const VacationManagementSystem = () => {
               }} onMouseEnter={(e)=>{e.currentTarget.style.background="rgba(255,255,255,0.2)";}} onMouseLeave={(e)=>{e.currentTarget.style.background="rgba(255,255,255,0.12)";}}>
                 <KeyRound size={16} /> تغيير PIN
               </button>
-              <button onClick={() => { localStorage.removeItem("vms_currentUser"); localStorage.removeItem("vms_currentView"); setCurrentView("login"); setCurrentUser(null); setLoginData({ email: "", password: "" }); setEmpCodeInput(""); setEmpPinInput(""); }} style={{
+              <button onClick={() => { secureLogout(); localStorage.removeItem("vms_currentView"); setCurrentView("login"); setCurrentUser(null); setLoginData({ email: "", password: "" }); setEmpCodeInput(""); setEmpPinInput(""); }} style={{
                 background: "linear-gradient(135deg, #ef4444, #dc2626)",
                 color: "white", border: "none", padding: "11px 18px", borderRadius: "13px",
                 fontWeight: "700", fontSize: "13.5px", cursor: "pointer", display: "flex", alignItems: "center", gap: "8px",
@@ -9028,7 +9681,7 @@ const AdminsTab = ({ supabase, logAction, currentUser }: {
     if (editingAdmin) {
       const update: { name: string; email: string; password?: string } = { name: form.name, email: form.email };
       if (form.password) {
-        update.password = await hashPassword(form.password);
+        update.password = form.password; // السيرفر بيعمل bcrypt
       }
       const { error: updateError } = await supabase.from("users").update(update).eq("id", editingAdmin.id);
       if (updateError) { alert("خطأ في التحديث: " + updateError.message); setSaving(false); return; }
@@ -9036,7 +9689,7 @@ const AdminsTab = ({ supabase, logAction, currentUser }: {
         await logAction("password_change", "users", editingAdmin.id, null, { admin_name: editingAdmin.name, changed_by: currentUser?.name || "غير معروف", description: `تم تغيير كلمة مرور الادمن "${editingAdmin.name}"` });
       }
     } else {
-      const hashedPassword = await hashPassword(form.password);
+      const hashedPassword = form.password; // السيرفر بيعمل bcrypt
       const { error } = await supabase.from("users").insert([{ name: form.name, email: form.email, password: hashedPassword, role: "admin" }]);
       if (error) { alert("خطأ: " + error.message); setSaving(false); return; }
     }
