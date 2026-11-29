@@ -244,6 +244,40 @@ const calculateWorkedDays = (returnDate: string, isOnVacation: boolean = false) 
 };
 
 // خلفيات تسجيل الدخول الموسمية: القيم الافتراضية قابلة للتعديل من صفحة المالك.
+
+// خلفية المناسبة: تتكيف مع أي نسبة أبعاد للصورة والشاشة (موبايل/كمبيوتر).
+// تلقائي: لو نسبة الصورة قريبة من نسبة الشاشة تتملي الشاشة (cover)، غير كده تظهر الصورة كاملة فوق نسخة مغبّشة منها (بدون قص أو تكبير).
+const SeasonalBackdrop = ({ url, fit, pos, overlay, base }: { url: string; fit?: string; pos?: string; overlay: string; base: string }) => {
+  const [ratio, setRatio] = useState(0);
+  const [vp, setVp] = useState(() => ({ w: window.innerWidth || 1, h: window.innerHeight || 1 }));
+  useEffect(() => {
+    const onResize = () => setVp({ w: window.innerWidth || 1, h: window.innerHeight || 1 });
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  useEffect(() => {
+    setRatio(0);
+    if (!url) return;
+    let alive = true;
+    const im = new Image();
+    im.onload = () => { if (alive && im.naturalWidth && im.naturalHeight) setRatio(im.naturalWidth / im.naturalHeight); };
+    im.src = url;
+    return () => { alive = false; };
+  }, [url]);
+  const vr = vp.w / vp.h;
+  const mode = fit === "cover" || fit === "contain" ? fit : (ratio && Math.abs(Math.log(ratio / vr)) > 0.25 ? "contain" : "cover");
+  const posCss = ({ top: "center top", bottom: "center bottom", left: "left center", right: "right center" } as any)[String(pos || "")] || "center center";
+  const u = `url("${String(url).replace(/"/g, "%22")}")`;
+  const fill: React.CSSProperties = { position: "absolute", top: 0, right: 0, bottom: 0, left: 0 };
+  return (
+    <div aria-hidden="true" style={{ position: "fixed", top: 0, right: 0, bottom: 0, left: 0, zIndex: -1, pointerEvents: "none", overflow: "hidden", background: base }}>
+      {mode === "contain" && <div style={{ ...fill, backgroundImage: u, backgroundSize: "cover", backgroundPosition: "center", backgroundRepeat: "no-repeat", filter: "blur(28px)", transform: "scale(1.15)" }} />}
+      <div style={{ ...fill, backgroundImage: u, backgroundSize: mode, backgroundPosition: mode === "cover" ? posCss : "center center", backgroundRepeat: "no-repeat" }} />
+      <div style={{ ...fill, background: overlay }} />
+    </div>
+  );
+};
+
 const DEFAULT_SEASONAL_LOGIN_EVENTS = [
   { id:"ramadan-2026", name:"رمضان", event_key:"ramadan", start_date:"2027-02-08", end_date:"2027-03-08", background_url:"/seasonal-login-ramadan.jpg", accent:"#fbbf24", enabled:true, priority:10 },
   { id:"eid-fitr-2026", name:"عيد الفطر", event_key:"eid_fitr", start_date:"2027-03-09", end_date:"2027-03-11", background_url:"/seasonal-login-eid-fitr.jpg", accent:"#fbbf24", enabled:true, priority:20 },
@@ -2244,7 +2278,10 @@ const VacationManagementSystem = () => {
       return saved ? JSON.parse(saved) : DEFAULT_SEASONAL_LOGIN_EVENTS;
     } catch { return DEFAULT_SEASONAL_LOGIN_EVENTS; }
   });
+  const [seasonalSaveError, setSeasonalSaveError] = useState("");
   const seasonalSavedRef = useRef<any[] | null>(null);
+  const seasonalLatestRef = useRef<any[]>([]);
+  const seasonalTimersRef = useRef<Record<string, any>>({});
   const [seasonalLoginImages, setSeasonalLoginImages] = useState<any[]>([]);
   const [seasonalImageIndex, setSeasonalImageIndex] = useState(0);
   const [seasonalImageUploading, setSeasonalImageUploading] = useState(false);
@@ -5264,6 +5301,7 @@ const VacationManagementSystem = () => {
     setBackupLoading(false);
   };
 
+  seasonalLatestRef.current = seasonalLoginEvents;
   const activeSeasonalLoginEvent = getSeasonalLoginEvent(seasonalLoginEvents, currentTime);
   const persistSeasonalLoginEvents = async (nextEvents: any[], changedId?: string) => {
     const previousEvents = seasonalSavedRef.current || seasonalLoginEvents;
@@ -5274,15 +5312,20 @@ const VacationManagementSystem = () => {
       id: event.id, name: event.name, event_key: event.event_key, start_date: event.start_date, end_date: event.end_date,
       background_url: event.background_url, accent: event.accent || "#6366f1", enabled: event.enabled !== false,
       priority: Number(event.priority || 0), annual: event.annual === true,
+      ...(event.bg_fit ? { bg_fit: event.bg_fit } : {}), ...(event.bg_pos ? { bg_pos: event.bg_pos } : {}),
     })), { onConflict:"id" });
     if (error && !/relation .* does not exist|could not find the table/i.test(error.message || "")) {
       // رجّع الشاشة لآخر حالة محفوظة بدل ما تفضل تعرض قيمة رفضها السيرفر
       setSeasonalLoginEvents(previousEvents);
       try { localStorage.setItem("vms_seasonal_login_events", JSON.stringify(previousEvents)); } catch {}
-      alert("تعذر حفظ إعداد المناسبة: " + error.message);
+      const errAny: any = error;
+      const errText = [errAny.message, errAny.code ? "(code: " + errAny.code + ")" : "", errAny.details || "", errAny.hint || ""].filter(Boolean).join(" ");
+      setSeasonalSaveError("تعذر حفظ إعداد المناسبة، ورجعنا آخر قيمة محفوظة. رد السيرفر: " + (errText || "بدون نص (خطأ غير معروف)"));
+      try { alert("تعذر حفظ إعداد المناسبة: " + (errText || "")); } catch {}
     }
     else {
       seasonalSavedRef.current = nextEvents;
+      setSeasonalSaveError("");
       await logAction("update", "seasonal_login_events", "settings", null, changedId ? rowsToSave : nextEvents);
     }
   };
@@ -5290,7 +5333,8 @@ const VacationManagementSystem = () => {
     await persistSeasonalLoginEvents(seasonalLoginEvents.map(event => String(event.id) === String(eventId) ? { ...event, ...patch } : event), eventId);
   };
   const persistSeasonalEventField = async (eventId: string, patch: any) => {
-    const current: any = seasonalLoginEvents.find(event => String(event.id) === String(eventId));
+    const latest = seasonalLatestRef.current.length ? seasonalLatestRef.current : seasonalLoginEvents;
+    const current: any = latest.find(event => String(event.id) === String(eventId));
     if (!current) return;
     const merged: any = { ...current, ...patch };
     // تاريخ فاضي أو غير صالح: لا يتم الحفظ (قيد قاعدة البيانات يرفضه)
@@ -5303,7 +5347,18 @@ const VacationManagementSystem = () => {
         else merged.start_date = merged.end_date;
       }
     }
-    await persistSeasonalLoginEvents(seasonalLoginEvents.map(event => String(event.id) === String(eventId) ? merged : event), eventId);
+    await persistSeasonalLoginEvents(latest.map(event => String(event.id) === String(eventId) ? merged : event), eventId);
+  };
+  // الحفظ بيحصل أول ما يتغير التاريخ (اختيار من منتقي التاريخ في الموبايل مش بيعمل blur)، مع تأخير بسيط عشان الكتابة اليدوية في الكمبيوتر
+  const scheduleSeasonalDateSave = (eventId: string, field: "start_date" | "end_date", value: string, delay = 500) => {
+    const key = eventId + ":" + field;
+    clearTimeout(seasonalTimersRef.current[key]);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number(value.slice(0, 4)) < 2000) return;
+    seasonalTimersRef.current[key] = setTimeout(() => {
+      const saved = (seasonalSavedRef.current || []).find((ev: any) => String(ev.id) === String(eventId));
+      if (saved && saved[field] === value) return;
+      void persistSeasonalEventField(eventId, { [field]: value });
+    }, delay);
   };
   const resetSeasonalLoginEvents = async () => {
     if (window.confirm("هل تريد إعادة جميع خلفيات المناسبات إلى الإعدادات الافتراضية؟")) await persistSeasonalLoginEvents(DEFAULT_SEASONAL_LOGIN_EVENTS);
@@ -5397,7 +5452,7 @@ const VacationManagementSystem = () => {
       <div dir="rtl" style={{
         minHeight: "100vh",
         background: currentView === "login" ? (activeSeasonalBackgroundUrl
-          ? `linear-gradient(135deg, rgba(8,15,42,0.68), rgba(15,23,42,0.78)), url("${String(activeSeasonalBackgroundUrl).replace(/"/g, "%22")}") center / cover no-repeat`
+          ? "#0f172a"
           : "linear-gradient(135deg, #0f0c29, #302b63, #24243e)") : "#f0f2f5",
         display: "flex",
         flexDirection: "column",
@@ -5406,8 +5461,10 @@ const VacationManagementSystem = () => {
         padding: "24px",
         position: "relative",
         overflow: "hidden",
+        isolation: "isolate",
         fontFamily: "Cairo, sans-serif",
       }}>
+        {activeSeasonalBackgroundUrl && currentView === "login" && <SeasonalBackdrop url={activeSeasonalBackgroundUrl} fit={activeSeasonalLoginEvent?.bg_fit} pos={activeSeasonalLoginEvent?.bg_pos} overlay="linear-gradient(135deg, rgba(8,15,42,0.68), rgba(15,23,42,0.78))" base="#0f172a" />}
         <button onClick={() => setDarkMode(v => !v)} title={darkMode ? "الوضع النهاري" : "الوضع الليلي"} style={{ position:"absolute", top:"18px", left:"22px", zIndex:10, width:"40px", height:"40px", borderRadius:"50%", border:"1px solid rgba(255,255,255,0.25)", background:"rgba(15,23,42,0.52)", color:"#fcd34d", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer" }}>{darkMode ? <Sun size={18}/> : <Moon size={18}/>}</button>
         {activeSeasonalLoginEvent && <div style={{ position:"absolute", top:"18px", right:"22px", zIndex:10, padding:"8px 14px", borderRadius:"999px", background:"rgba(15,23,42,0.52)", border:`1px solid ${activeSeasonalLoginEvent.accent || "#fbbf24"}`, color:"white", fontSize:"12px", fontWeight:"800", backdropFilter:"blur(10px)" }}>✦ أجواء {activeSeasonalLoginEvent.name}</div>}
 
@@ -5590,7 +5647,8 @@ const VacationManagementSystem = () => {
   // ==================== ADMIN VIEW ====================
   if (currentView === "admin") {
     return (
-          <div className="min-h-screen flex" data-vms-shell="1" dir="rtl" style={{ backgroundImage:activeSeasonalBackgroundUrl ? `radial-gradient(rgba(79,70,229,0.10) 1px, transparent 1px), linear-gradient(rgba(238,242,255,0.50),rgba(238,242,255,0.62)), url("${String(activeSeasonalBackgroundUrl).replace(/"/g, "%22")}")` : "radial-gradient(rgba(79,70,229,0.13) 1.2px, transparent 1.4px), radial-gradient(circle at 100% 0%, rgba(99,102,241,0.22), transparent 42%), radial-gradient(circle at 0% 100%, rgba(139,92,246,0.18), transparent 42%), linear-gradient(135deg,#e8edff,#dfe6ff 55%,#ebe5ff)", backgroundSize: activeSeasonalBackgroundUrl ? "26px 26px, cover, cover" : "26px 26px, auto, auto, auto", backgroundAttachment:"fixed" }}>
+          <div className="min-h-screen flex" data-vms-shell="1" dir="rtl" style={{ isolation:"isolate", backgroundImage:activeSeasonalBackgroundUrl ? "radial-gradient(rgba(79,70,229,0.10) 1px, transparent 1px)" : "radial-gradient(rgba(79,70,229,0.13) 1.2px, transparent 1.4px), radial-gradient(circle at 100% 0%, rgba(99,102,241,0.22), transparent 42%), radial-gradient(circle at 0% 100%, rgba(139,92,246,0.18), transparent 42%), linear-gradient(135deg,#e8edff,#dfe6ff 55%,#ebe5ff)", backgroundSize: activeSeasonalBackgroundUrl ? "26px 26px" : "26px 26px, auto, auto, auto", backgroundAttachment:"fixed" }}>
+            {activeSeasonalBackgroundUrl && <SeasonalBackdrop url={activeSeasonalBackgroundUrl} fit={activeSeasonalLoginEvent?.bg_fit} pos={activeSeasonalLoginEvent?.bg_pos} overlay="linear-gradient(rgba(238,242,255,0.50),rgba(238,242,255,0.62))" base="#e8edff" />}
 
         {/* Overlay للموبايل */}
         {sidebarOpen && (
@@ -7817,6 +7875,7 @@ const VacationManagementSystem = () => {
                       <div style={{ display:"flex", gap:"8px", flexWrap:"wrap" }}><button onClick={() => setShowSeasonalEventForm(value => !value)} style={{ border:"none", color:"white", background:"linear-gradient(135deg,#4f46e5,#7c3aed)", borderRadius:"11px", padding:"10px 14px", fontFamily:"inherit", fontWeight:"900", cursor:"pointer" }}>+ إضافة مناسبة</button><button onClick={resetSeasonalLoginEvents} style={{ border:"1px solid #c4b5fd", color:"#6d28d9", background:"#faf5ff", borderRadius:"10px", padding:"10px 12px", fontFamily:"inherit", fontWeight:"800", cursor:"pointer" }}>إعادة الافتراضي</button><Sparkles size={26} color="#7c3aed" /></div>
                     </div>
                     <div style={{ marginBottom:"14px", padding:"12px 14px", borderRadius:"14px", background:activeSeasonalLoginEvent ? "#ecfdf5" : "#f8fafc", border:`1px solid ${activeSeasonalLoginEvent ? "#a7f3d0" : "#e2e8f0"}`, color:activeSeasonalLoginEvent ? "#047857" : "#64748b", fontSize:"13px", fontWeight:"800" }}>المناسبة النشطة اليوم: {activeSeasonalLoginEvent ? activeSeasonalLoginEvent.name : "لا توجد مناسبة مفعلة الآن — ستظهر الخلفية الافتراضية للنظام"}</div>
+                    {seasonalSaveError && <div data-vms-keep="1" style={{ background:"#fef2f2", border:"2px solid #ef4444", color:"#991b1b", borderRadius:"12px", padding:"12px 14px", marginBottom:"12px", fontSize:"13px", fontWeight:800, lineHeight:1.7, direction:"ltr", textAlign:"left", wordBreak:"break-word" }}><div style={{ display:"flex", justifyContent:"space-between", gap:"10px" }}><span>{seasonalSaveError}</span><button onClick={() => setSeasonalSaveError("")} style={{ border:"none", background:"transparent", color:"#991b1b", fontSize:"16px", cursor:"pointer" }}>✕</button></div></div>}
                     {showSeasonalEventForm && <div style={{ border:"1px solid #c7d2fe", background:"#f8faff", borderRadius:"16px", padding:"16px", marginBottom:"14px" }}>
                       <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))", gap:"9px" }}>
                         <input value={seasonalEventForm.name} onChange={e => setSeasonalEventForm({...seasonalEventForm, name:e.target.value})} placeholder="اسم المناسبة" style={{ padding:"10px", border:"1px solid #cbd5e1", borderRadius:"9px", fontFamily:"inherit" }} />
@@ -7839,8 +7898,8 @@ const VacationManagementSystem = () => {
                             return <div style={{ display:"inline-block", marginBottom:"10px", padding:"3px 10px", borderRadius:"999px", background:tone[0], color:tone[1], fontSize:"11px", fontWeight:"800" }}>{label}</div>;
                           })()}
                           <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", gap:"10px", flexWrap:"wrap", marginBottom:"12px" }}><div style={{ display:"flex", alignItems:"center", gap:"10px" }}><div style={{ width:"58px", height:"38px", borderRadius:"9px", background:eventImages[0]?.image_url ? `url(${eventImages[0].image_url}) center/cover` : event.background_url ? `url(${event.background_url}) center/cover` : "linear-gradient(135deg,#312e81,#7c3aed)", border:"1px solid #cbd5e1" }} /><strong style={{ color:"#1e293b", fontSize:"15px" }}>{event.name}</strong><span style={{ fontSize:"11px", color:"#64748b" }}>{eventImages.length} صورة</span></div><label style={{ display:"flex", alignItems:"center", gap:"6px", fontSize:"12px", fontWeight:"900", color:event.enabled === false ? "#94a3b8" : "#059669" }}><input type="checkbox" checked={event.enabled !== false} onChange={e => updateSeasonalLoginEvent(event.id, { enabled:e.target.checked })} /> مفعلة</label></div>
-                          <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))", gap:"8px" }}><input value={event.name || ""} onChange={e => setSeasonalLoginEvents(items => items.map(item => item.id === event.id ? { ...item, name:e.target.value } : item))} onBlur={e => persistSeasonalEventField(event.id, { name:e.currentTarget.value })} placeholder="اسم المناسبة" style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"9px", fontFamily:"inherit" }} /><input type="date" value={event.start_date || ""} onChange={e => setSeasonalLoginEvents(items => items.map(item => item.id === event.id ? { ...item, start_date:e.target.value } : item))} onBlur={e => persistSeasonalEventField(event.id, { start_date:e.currentTarget.value })} style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"9px" }} /><input type="date" value={event.end_date || ""} onChange={e => setSeasonalLoginEvents(items => items.map(item => item.id === event.id ? { ...item, end_date:e.target.value } : item))} onBlur={e => persistSeasonalEventField(event.id, { end_date:e.currentTarget.value })} style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"9px" }} /><input type="number" value={Number(event.priority || 0)} min="0" onChange={e => setSeasonalLoginEvents(items => items.map(item => item.id === event.id ? { ...item, priority:Number(e.target.value) } : item))} onBlur={e => persistSeasonalEventField(event.id, { priority:Number(e.currentTarget.value || 0) })} placeholder="الأولوية" style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"9px" }} /></div>
-                          <div style={{ display:"flex", alignItems:"center", gap:"12px", flexWrap:"wrap", color:"#64748b", fontSize:"11px", marginTop:"9px" }}><label style={{ display:"flex", alignItems:"center", gap:"5px", fontWeight:"800" }}><input type="checkbox" checked={event.annual === true} onChange={e => updateSeasonalLoginEvent(event.id, { annual:e.target.checked })} /> تتكرر سنويًا</label><span>الفترة: {event.start_date || "—"} إلى {event.end_date || "—"}</span><label style={{ display:"flex", alignItems:"center", gap:"6px", color:"#4f46e5", fontWeight:"900", cursor:"pointer" }}><input type="file" accept="image/*" multiple style={{ display:"none" }} onChange={async e => { const files = Array.from(e.target.files || []) as File[]; for (const file of files) await uploadSeasonalLoginImage(event, file); e.currentTarget.value=""; }} /><span style={{ border:"1px solid #a5b4fc", background:"#eef2ff", padding:"7px 10px", borderRadius:"9px" }}>{seasonalImageUploading ? "جاري الرفع..." : "+ رفع صور من الجهاز"}</span></label></div>
+                          <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))", gap:"8px" }}><input value={event.name || ""} onChange={e => setSeasonalLoginEvents(items => items.map(item => item.id === event.id ? { ...item, name:e.target.value } : item))} onBlur={e => persistSeasonalEventField(event.id, { name:e.currentTarget.value })} placeholder="اسم المناسبة" style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"9px", fontFamily:"inherit" }} /><input type="date" value={event.start_date || ""} onChange={e => { const v = e.target.value; setSeasonalLoginEvents(items => items.map(item => item.id === event.id ? { ...item, start_date:v } : item)); scheduleSeasonalDateSave(event.id, "start_date", v); }} onBlur={e => scheduleSeasonalDateSave(event.id, "start_date", e.currentTarget.value, 0)} style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"9px" }} /><input type="date" value={event.end_date || ""} onChange={e => { const v = e.target.value; setSeasonalLoginEvents(items => items.map(item => item.id === event.id ? { ...item, end_date:v } : item)); scheduleSeasonalDateSave(event.id, "end_date", v); }} onBlur={e => scheduleSeasonalDateSave(event.id, "end_date", e.currentTarget.value, 0)} style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"9px" }} /><input type="number" value={Number(event.priority || 0)} min="0" onChange={e => setSeasonalLoginEvents(items => items.map(item => item.id === event.id ? { ...item, priority:Number(e.target.value) } : item))} onBlur={e => persistSeasonalEventField(event.id, { priority:Number(e.currentTarget.value || 0) })} placeholder="الأولوية" style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"9px" }} /></div>
+                          <div style={{ display:"flex", alignItems:"center", gap:"12px", flexWrap:"wrap", color:"#64748b", fontSize:"11px", marginTop:"9px" }}><label style={{ display:"flex", alignItems:"center", gap:"5px", fontWeight:"800" }}><input type="checkbox" checked={event.annual === true} onChange={e => updateSeasonalLoginEvent(event.id, { annual:e.target.checked })} /> تتكرر سنويًا</label><select value={event.bg_fit === "contain" || event.bg_fit === "cover" ? event.bg_fit : "auto"} onChange={e => updateSeasonalLoginEvent(event.id, { bg_fit:e.target.value })} style={{ padding:"5px 8px", border:"1px solid #e2e8f0", borderRadius:"8px", fontFamily:"inherit", fontSize:"11px" }} title="طريقة عرض الصورة"><option value="auto">تلقائي (يناسب أي شاشة)</option><option value="cover">ملء الشاشة (قص الأطراف)</option><option value="contain">الصورة كاملة بدون قص</option></select><select value={event.bg_pos || "center"} onChange={e => updateSeasonalLoginEvent(event.id, { bg_pos:e.target.value })} style={{ padding:"5px 8px", border:"1px solid #e2e8f0", borderRadius:"8px", fontFamily:"inherit", fontSize:"11px" }} title="نقطة تركيز الصورة"><option value="center">التركيز: الوسط</option><option value="top">التركيز: الأعلى</option><option value="bottom">التركيز: الأسفل</option><option value="left">التركيز: اليسار</option><option value="right">التركيز: اليمين</option></select><span>الفترة: {event.start_date || "—"} إلى {event.end_date || "—"}</span><label style={{ display:"flex", alignItems:"center", gap:"6px", color:"#4f46e5", fontWeight:"900", cursor:"pointer" }}><input type="file" accept="image/*" multiple style={{ display:"none" }} onChange={async e => { const files = Array.from(e.target.files || []) as File[]; for (const file of files) await uploadSeasonalLoginImage(event, file); e.currentTarget.value=""; }} /><span style={{ border:"1px solid #a5b4fc", background:"#eef2ff", padding:"7px 10px", borderRadius:"9px" }}>{seasonalImageUploading ? "جاري الرفع..." : "+ رفع صور من الجهاز"}</span></label></div>
                           {eventImages.length > 0 && <div style={{ display:"grid", gap:"8px", marginTop:"12px" }}>{eventImages.map((image: any, index: number) => <div key={image.id} style={{ display:"grid", gridTemplateColumns:"72px 1fr auto", alignItems:"center", gap:"10px", padding:"8px", border:"1px solid #eef2f7", borderRadius:"10px", background:"#fbfdff" }}><img src={image.image_url} alt={event.name} style={{ width:"72px", height:"42px", objectFit:"cover", borderRadius:"7px", border:"1px solid #e2e8f0" }} /><div style={{ display:"flex", alignItems:"center", gap:"8px", flexWrap:"wrap" }}><span style={{ fontSize:"11px", color:"#64748b" }}>الصورة {index + 1}</span><label style={{ fontSize:"11px", color:"#475569", fontWeight:"800" }}>مدة العرض بالثواني <input type="number" min="3" max="3600" value={Number(image.display_seconds || 10)} onChange={e => updateSeasonalLoginImage(image.id, { display_seconds:Math.max(3, Number(e.target.value || 10)) })} style={{ width:"75px", padding:"5px", marginRight:"5px", border:"1px solid #cbd5e1", borderRadius:"7px" }} /></label><label style={{ fontSize:"11px", color:"#059669", fontWeight:"800" }}><input type="checkbox" checked={image.enabled !== false} onChange={e => updateSeasonalLoginImage(image.id, { enabled:e.target.checked })} /> تظهر</label></div><button onClick={() => deleteSeasonalLoginImage(image)} style={{ border:"none", color:"#dc2626", background:"#fff1f2", borderRadius:"8px", padding:"7px", cursor:"pointer" }} title="حذف الصورة"><Trash2 size={15} /></button></div>)}</div>}
                         </div>;
                       })}
