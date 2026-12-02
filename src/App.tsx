@@ -6,7 +6,7 @@ import emailjs from "@emailjs/browser";
 import jsPDF from "jspdf";
 import html2canvas from "html2canvas";
 import {
-  LayoutDashboard, Users, LogOut, Plus, Trash2, Calendar, CheckCircle,
+  LayoutDashboard, Users, LogOut, Plus, Trash2, Calendar, CheckCircle, Archive, ArchiveRestore,
   Clock, Search, Edit3, ShieldCheck, Download, Loader2,
   ArrowUpRight, CalendarDays, X, UserPlus, Upload, Bell, MessageSquare,
   FileDown, BarChart3, Building2, TrendingUp,
@@ -2117,6 +2117,523 @@ const PhoneField = ({
   );
 };
 
+// ==================== أنواع الإجازات + مرفقات الإجازات + سلة المحذوفات + فحص سلامة البيانات ====================
+// قواعد كل نوع إجازة (أعمدة جديدة في vacation_types): deducts_balance | yearly_limit | requires_attachment
+// «راحة» و«مأمورية» و«امتداد» أسماء محجوزة ليها سلوك خاص في التطبيق، فمش بتتغير أسماءها ولا بتتحذف.
+const LOCKED_TYPE_NAMES = ["راحة", "مأمورية", "امتداد"];
+const typeNoDeduct = (t: any): boolean => isMissionVacationType(t) || t?.deducts_balance === false;
+const typeYearUsed = (empId: any, typeId: any, year: number, reqs: any[], excludeId: any = null): number =>
+  reqs
+    .filter(r => r.status === "approved" && String(r.employee_id) === String(empId) && String(r.vacation_type_id) === String(typeId)
+      && String(r.id) !== String(excludeId ?? "") && Number(String(r.effective_start_date || r.start_date || "").slice(0, 4)) === year)
+    .reduce((s, r) => s + Number(r.days || 0), 0);
+// رسالة تنبيه (للعلم) لو الإجازة هتتخطى الحد السنوي للنوع؛ فاضية لو مفيش مشكلة
+const typeQuotaMessage = (t: any, emp: any, reqs: any[], start: any, days: any, excludeId: any = null): string => {
+  const limit = Number(t?.yearly_limit || 0);
+  if (!t || !(limit > 0) || !emp) return "";
+  const year = Number(String(start || "").slice(0, 4)) || new Date().getFullYear();
+  const used = typeYearUsed(emp.id, t.id, year, reqs, excludeId);
+  const after = used + Number(days || 0);
+  if (after <= limit) return "";
+  return "نوع «" + t.name + "»: " + (emp.name || "الموظف") + " استخدم " + used + " يوم في " + year + " والحد السنوي " + limit + " يوم.\nمع هذه الإجازة يصبح " + after + " يوم (تجاوز " + (after - limit) + " يوم).";
+};
+
+const ATT_MAX_BYTES = 1500000;
+const attStore: { meta: any[]; open: (t: any) => void } = { meta: [], open: () => {} };
+const attSize = (n: number) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB");
+
+// تجهيز الملف قبل الرفع: الصور بتتصغر وتتحول JPG، وPDF حد أقصى 1.5MB
+const prepareAttachment = (file: File): Promise<{ data: string; mime: string; size: number; name: string }> => new Promise((resolve, reject) => {
+  const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+  const isImg = /^image\//.test(file.type);
+  if (!isImg && !isPdf) return reject(new Error("المسموح صورة أو PDF فقط"));
+  const reader = new FileReader();
+  reader.onerror = () => reject(new Error("تعذر قراءة الملف"));
+  reader.onload = () => {
+    const url = String(reader.result || "");
+    if (isPdf) {
+      const b64 = url.split(",")[1] || "";
+      const size = Math.floor(b64.length * 3 / 4);
+      if (size > ATT_MAX_BYTES) return reject(new Error("ملف PDF كبير (" + attSize(size) + ")، الحد الأقصى " + attSize(ATT_MAX_BYTES)));
+      return resolve({ data: b64, mime: "application/pdf", size, name: file.name });
+    }
+    const img = new Image();
+    img.onerror = () => reject(new Error("تعذر قراءة الصورة (لو HEIC جرّب JPG أو PNG)"));
+    img.onload = () => {
+      const sc = Math.min(1, 1600 / Math.max(img.width, img.height));
+      const cv = document.createElement("canvas");
+      cv.width = Math.max(1, Math.round(img.width * sc)); cv.height = Math.max(1, Math.round(img.height * sc));
+      const ctx = cv.getContext("2d");
+      if (!ctx) return reject(new Error("المتصفح لا يدعم ضغط الصور"));
+      ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, cv.width, cv.height); ctx.drawImage(img, 0, 0, cv.width, cv.height);
+      let q = 0.75; let out = cv.toDataURL("image/jpeg", q);
+      while (out.length * 3 / 4 > ATT_MAX_BYTES && q > 0.35) { q -= 0.1; out = cv.toDataURL("image/jpeg", q); }
+      const b64 = out.split(",")[1] || "";
+      const size = Math.floor(b64.length * 3 / 4);
+      if (size > ATT_MAX_BYTES) return reject(new Error("الصورة كبيرة حتى بعد الضغط"));
+      resolve({ data: b64, mime: "image/jpeg", size, name: file.name.replace(/\.[^.]+$/, "") + ".jpg" });
+    };
+    img.src = url;
+  };
+  reader.readAsDataURL(file);
+});
+// يرجّع قائمة أخطاء (فاضية = كله اترفع)
+const uploadLeaveAttachments = async (files: File[], requestId: any, employeeId: any, uploader: string): Promise<string[]> => {
+  const errs: string[] = [];
+  for (const f of files) {
+    try {
+      const p = await prepareAttachment(f);
+      const { error } = await supabase.from("leave_attachments").insert([{ request_id: String(requestId), employee_id: String(employeeId), file_name: p.name, mime_type: p.mime, size_bytes: p.size, data: p.data, uploaded_by: uploader || null }]);
+      if (error) errs.push(f.name + ": " + error.message);
+    } catch (e: any) { errs.push(f.name + ": " + (e?.message || "خطأ")); }
+  }
+  return errs;
+};
+
+const AttachChip = ({ reqId, empId, empName, typeId }: any) => {
+  const n = attStore.meta.filter(m => String(m.request_id) === String(reqId)).length;
+  return (
+    <button type="button" title="مرفقات الإجازة" onClick={e => { e.stopPropagation(); attStore.open({ requestId: reqId, employeeId: empId, employeeName: empName, typeId }); }}
+      style={{ marginRight: 6, padding: "2px 8px", borderRadius: 20, border: "1px solid " + (n ? "#16a34a" : "#cbd5e1"), background: n ? "#f0fdf4" : "#f8fafc", color: n ? "#15803d" : "#64748b", fontSize: 11, fontWeight: 800, cursor: "pointer" }}>
+      📎{n ? " " + n : " +"}
+    </button>
+  );
+};
+
+const AttachmentsModal = ({ target, meta, vacationTypes, canUpload, canDelete, uploader, onClose, onChanged }: any) => {
+  const [busy, setBusy] = useState(false);
+  const [viewing, setViewing] = useState<any>(null);
+  const items = meta.filter((m: any) => String(m.request_id) === String(target.requestId));
+  const type = vacationTypes.find((t: any) => String(t.id) === String(target.typeId));
+  const openItem = async (m: any) => {
+    setBusy(true);
+    const { data, error } = await supabase.from("leave_attachments").select("data,mime_type,file_name").eq("id", m.id).maybeSingle();
+    setBusy(false);
+    if (error || !data) return alert("تعذر فتح المرفق: " + (error?.message || "غير موجود"));
+    try {
+      const bin = atob(data.data); const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      const blobUrl = URL.createObjectURL(new Blob([arr], { type: data.mime_type }));
+      setViewing({ name: data.file_name, mime: data.mime_type, url: blobUrl });
+    } catch { alert("تعذر قراءة محتوى المرفق"); }
+  };
+  const onPick = async (e: any) => {
+    const files: File[] = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!files.length) return;
+    setBusy(true);
+    const errs = await uploadLeaveAttachments(files, target.requestId, target.employeeId, uploader);
+    setBusy(false);
+    if (errs.length) alert("تعذر رفع:\n" + errs.join("\n") + "\n\nلو الرسالة عن جدول ناقص: شغّل ملف 08_leave_types_attachments.sql الأول.");
+    onChanged();
+  };
+  const del = async (m: any) => {
+    if (!window.confirm("حذف المرفق «" + m.file_name + "»؟")) return;
+    const { error } = await supabase.from("leave_attachments").delete().eq("id", m.id);
+    if (error) return alert("تعذر الحذف: " + error.message);
+    onChanged();
+  };
+  const closeAll = () => { if (viewing?.url) URL.revokeObjectURL(viewing.url); onClose(); };
+  return ReactDOM.createPortal(
+    <div style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.6)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16, zIndex: 10000 }} onClick={closeAll}>
+      <div dir="rtl" onClick={e => e.stopPropagation()} style={{ background: "white", borderRadius: 20, width: "100%", maxWidth: 520, maxHeight: "92vh", overflowY: "auto", padding: 20, boxShadow: "0 24px 60px rgba(0,0,0,0.25)" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+          <h3 style={{ margin: 0, fontWeight: 900, fontSize: 16 }}>📎 مرفقات الإجازة{target.employeeName ? " - " + target.employeeName : ""}</h3>
+          <button onClick={closeAll} style={{ border: "1px solid #e2e8f0", borderRadius: 10, padding: "6px 10px", cursor: "pointer", background: "white" }}><X size={16} /></button>
+        </div>
+        {type?.requires_attachment && items.length === 0 && <div style={{ background: "#fef2f2", border: "1px solid #fecaca", color: "#b91c1c", borderRadius: 10, padding: "8px 10px", fontSize: 12, fontWeight: 800, marginBottom: 10 }}>⚠️ نوع «{type.name}» مطلوب له مستند ولسه ما اترفعش.</div>}
+        {items.length === 0 && <div style={{ color: "#94a3b8", textAlign: "center", padding: 18, fontWeight: 700 }}>لا توجد مرفقات</div>}
+        {items.map((m: any) => (
+          <div key={m.id} style={{ display: "flex", alignItems: "center", gap: 8, border: "1px solid #94a3b8", borderRadius: 10, padding: "8px 10px", marginBottom: 6 }}>
+            <span style={{ fontSize: 20 }}>{m.mime_type === "application/pdf" ? "📄" : "🖼️"}</span>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontWeight: 800, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.file_name}</div>
+              <div style={{ fontSize: 11, color: "#64748b" }}>{attSize(Number(m.size_bytes || 0))} · {m.uploaded_by || "-"} · {String(m.created_at || "").slice(0, 10)}</div>
+            </div>
+            <button disabled={busy} onClick={() => openItem(m)} style={{ background: "#eef2ff", color: "#4f46e5", border: "none", borderRadius: 8, padding: "6px 10px", fontWeight: 800, fontSize: 12, cursor: "pointer" }}>عرض</button>
+            {canDelete && <button disabled={busy} onClick={() => del(m)} style={{ background: "#fee2e2", color: "#dc2626", border: "none", borderRadius: 8, padding: "6px 10px", fontWeight: 800, fontSize: 12, cursor: "pointer" }}>حذف</button>}
+          </div>
+        ))}
+        {viewing && (
+          <div style={{ marginTop: 10, border: "1px solid #cbd5e1", borderRadius: 12, padding: 8 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6, gap: 8 }}>
+              <b style={{ fontSize: 12 }}>{viewing.name}</b>
+              <a href={viewing.url} target="_blank" rel="noreferrer" download={viewing.name} style={{ fontSize: 12, fontWeight: 800, color: "#4f46e5" }}>فتح / تنزيل</a>
+            </div>
+            {viewing.mime === "application/pdf"
+              ? <iframe title="pdf" src={viewing.url} style={{ width: "100%", height: 380, border: "none" }} />
+              : <img alt={viewing.name} src={viewing.url} style={{ width: "100%", borderRadius: 8 }} />}
+          </div>
+        )}
+        {canUpload && (
+          <label style={{ display: "block", marginTop: 12, textAlign: "center", background: busy ? "#94a3b8" : "linear-gradient(135deg,#4f46e5,#7c3aed)", color: "white", borderRadius: 12, padding: 12, fontWeight: 900, cursor: busy ? "wait" : "pointer", fontSize: 14 }}>
+            {busy ? "جاري المعالجة..." : "＋ إضافة مرفق (صورة أو PDF)"}
+            <input type="file" accept="image/*,application/pdf" multiple disabled={busy} onChange={onPick} style={{ display: "none" }} />
+          </label>
+        )}
+      </div>
+    </div>, document.body);
+};
+
+// ملاحظة قواعد النوع المختار (تظهر في نماذج الإجازة)
+const TypeRuleHint = ({ type, emp, reqs, start }: any) => {
+  if (!type || isRestVacationType(type) || isMissionVacationType(type)) return null;
+  const parts: string[] = [];
+  const limit = Number(type.yearly_limit || 0);
+  if (type.deducts_balance === false) parts.push("لا يخصم من رصيد الإجازات");
+  if (limit > 0) {
+    const y = Number(String(start || "").slice(0, 4)) || new Date().getFullYear();
+    const used = emp ? typeYearUsed(emp.id, type.id, y, reqs) : 0;
+    parts.push("الحد السنوي " + limit + " يوم، المستخدم " + used + "، المتبقي " + Math.max(0, limit - used));
+  }
+  if (type.requires_attachment) parts.push("مطلوب إرفاق مستند (مثل تقرير طبي)");
+  if (parts.length === 0) return null;
+  return <div style={{ marginTop: 6, color: "#0f766e", background: "#ccfbf1", borderRadius: 10, padding: "8px 10px", fontSize: 11, fontWeight: 800 }}>ℹ️ «{type.name}»: {parts.join(" · ")}</div>;
+};
+
+// ===== شاشة أنواع الإجازات: القواعد + تقرير الأرصدة حسب النوع =====
+const LeaveTypesScreen = ({ vacationTypes, requests, employees, departments, reload }: any) => {
+  const [year, setYear] = useState(new Date().getFullYear());
+  const [drafts, setDrafts] = useState<Record<string, any>>({});
+  const [nt, setNt] = useState<any>({ name: "", color: "#2563eb", deducts_balance: true, yearly_limit: "", requires_attachment: false });
+  const [deptF, setDeptF] = useState("all");
+  const [onlyUsed, setOnlyUsed] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const th: any = { border: "1px solid #94a3b8", padding: "10px 8px", background: "#4f46e5", color: "white", fontWeight: 900, textAlign: "center", fontSize: 13, whiteSpace: "nowrap" };
+  const td: any = { border: "1px solid #94a3b8", padding: "8px", textAlign: "center", fontSize: 13, background: "white" };
+  const inp: any = { padding: "6px 8px", border: "1px solid #cbd5e1", borderRadius: 8, fontSize: 13, outline: "none", width: "100%", boxSizing: "border-box" };
+  const g = (t: any, k: string) => {
+    const d = drafts[t.id];
+    if (d && d[k] !== undefined) return d[k];
+    if (k === "deducts_balance") return t.deducts_balance !== false;
+    if (k === "requires_attachment") return !!t.requires_attachment;
+    if (k === "yearly_limit") return t.yearly_limit ?? "";
+    if (k === "color") return t.color || "#64748b";
+    return t[k] ?? "";
+  };
+  const s = (t: any, k: string, v: any) => setDrafts(d => ({ ...d, [t.id]: { ...(d[t.id] || {}), [k]: v } }));
+  const usedCount = (t: any) => requests.filter((r: any) => String(r.vacation_type_id) === String(t.id)).length;
+  const missingCol = "\nلو الرسالة عن عمود ناقص: شغّل ملف 08_leave_types_attachments.sql الأول.";
+  const save = async (t: any) => {
+    const d = drafts[t.id]; if (!d) return;
+    const payload: any = {};
+    if (d.name !== undefined) { const n = String(d.name).trim(); if (!n) return alert("اكتب اسم النوع"); payload.name = n; }
+    if (d.color !== undefined) payload.color = d.color;
+    if (d.deducts_balance !== undefined) payload.deducts_balance = !!d.deducts_balance;
+    if (d.requires_attachment !== undefined) payload.requires_attachment = !!d.requires_attachment;
+    if (d.yearly_limit !== undefined) {
+      const v = String(d.yearly_limit).trim();
+      if (v !== "" && !(Number(v) >= 0)) return alert("الحد السنوي لازم يكون رقم");
+      payload.yearly_limit = v === "" ? null : Number(v);
+    }
+    setBusy(true);
+    const { error } = await supabase.from("vacation_types").update(payload).eq("id", t.id);
+    setBusy(false);
+    if (error) return alert("تعذر الحفظ: " + error.message + missingCol);
+    setDrafts(x => { const n = { ...x }; delete n[t.id]; return n; });
+    reload();
+  };
+  const remove = async (t: any) => {
+    if (usedCount(t) > 0) return alert("النوع مستخدم في " + usedCount(t) + " إجازة/طلب، مينفعش يتحذف.");
+    if (!window.confirm("حذف نوع «" + t.name + "»؟")) return;
+    const { error } = await supabase.from("vacation_types").delete().eq("id", t.id);
+    if (error) return alert("تعذر الحذف: " + error.message);
+    reload();
+  };
+  const add = async () => {
+    const name = String(nt.name || "").trim();
+    if (!name) return alert("اكتب اسم النوع");
+    if (vacationTypes.some((t: any) => String(t.name).trim() === name)) return alert("النوع ده موجود بالفعل");
+    const v = String(nt.yearly_limit).trim();
+    if (v !== "" && !(Number(v) >= 0)) return alert("الحد السنوي لازم يكون رقم");
+    setBusy(true);
+    const { error } = await supabase.from("vacation_types").insert([{ name, color: nt.color, deducts_balance: !!nt.deducts_balance, yearly_limit: v === "" ? null : Number(v), requires_attachment: !!nt.requires_attachment }]);
+    setBusy(false);
+    if (error) return alert("تعذر الإضافة: " + error.message + missingCol);
+    setNt({ name: "", color: "#2563eb", deducts_balance: true, yearly_limit: "", requires_attachment: false });
+    reload();
+  };
+
+  // ----- تقرير الأرصدة حسب النوع -----
+  const typesForReport = vacationTypes.filter((t: any) => !isRestVacationType(t) && !isMissionVacationType(t) && String(t.name).trim() !== "امتداد");
+  const usedBy = (empId: any, t: any) => typeYearUsed(empId, t.id, year, requests);
+  const activeTypes = typesForReport.filter((t: any) => Number(t.yearly_limit || 0) > 0 || employees.some((e: any) => usedBy(e.id, t) > 0));
+  const empRows = employees
+    .filter((e: any) => deptF === "all" || String(e.department_id) === String(deptF))
+    .filter((e: any) => !onlyUsed || activeTypes.some((t: any) => usedBy(e.id, t) > 0))
+    .sort((a: any, b: any) => String(a.name).localeCompare(String(b.name), "ar"));
+  const cell = (e: any, t: any) => { const u = usedBy(e.id, t); const l = Number(t.yearly_limit || 0); return l > 0 ? u + " / " + l : (u > 0 ? String(u) : "-"); };
+  const headers = ["الموظف", "الكود", "القسم", ...activeTypes.map((t: any) => t.name + (Number(t.yearly_limit || 0) > 0 ? " (حد " + t.yearly_limit + ")" : ""))];
+  const rowsOut = empRows.map((e: any) => [e.name, e.code || "", departments.find((d: any) => String(d.id) === String(e.department_id))?.name || "", ...activeTypes.map((t: any) => cell(e, t))]);
+  const totals = ["الإجمالي", "", "", ...activeTypes.map((t: any) => empRows.reduce((sum: number, e: any) => sum + usedBy(e.id, t), 0))];
+  const title = "تقرير أنواع الإجازات " + year;
+
+  return (
+    <div style={{ width: "100%", boxSizing: "border-box" }} className="space-y-6">
+      <h2 className="text-2xl font-black">أنواع الإجازات وقواعدها</h2>
+      <div style={{ background: "#eef2ff", border: "1px solid #c7d2fe", borderRadius: 14, padding: "10px 14px", fontSize: 12, color: "#3730a3", fontWeight: 700, lineHeight: 1.8 }}>
+        لكل نوع تحدد: هل يخصم من رصيد الإجازات؟ وهل له حد سنوي لكل موظف (مثلًا العارضة 6 أيام)؟ وهل مطلوب له مستند (مثلًا المرضية)؟<br />
+        التطبيق بيحذّرك (للعلم، وتقدر تكمل) لو الإجازة هتتخطى الحد السنوي أو نوع مطلوب له مستند من غير مرفق. «راحة» و«مأمورية» و«امتداد» ليهم سلوك خاص ثابت.
+      </div>
+      <div className="bg-white rounded-[2rem] shadow-sm border overflow-x-auto">
+        <table style={{ width: "100%", borderCollapse: "collapse", border: "2px solid #94a3b8" }}>
+          <thead><tr>
+            <th style={th}>النوع</th><th style={th}>اللون</th><th style={th}>يخصم من الرصيد</th><th style={th}>حد سنوي (أيام)</th><th style={th}>مطلوب مستند</th><th style={th}>مستخدم</th><th style={th}>إجراءات</th>
+          </tr></thead>
+          <tbody>
+            {vacationTypes.map((t: any) => {
+              const locked = LOCKED_TYPE_NAMES.includes(String(t.name).trim());
+              const dirty = !!drafts[t.id];
+              return (
+                <tr key={t.id}>
+                  <td style={td}>{locked ? <b>{t.name} 🔒</b> : <input style={inp} value={g(t, "name")} onChange={e => s(t, "name", e.target.value)} />}</td>
+                  <td style={td}><input type="color" value={String(g(t, "color")).length === 7 ? g(t, "color") : "#64748b"} onChange={e => s(t, "color", e.target.value)} style={{ width: 40, height: 28, border: "none", background: "none", cursor: "pointer" }} /></td>
+                  <td style={td}>{locked ? <span style={{ color: "#64748b", fontSize: 12 }}>{isMissionVacationType(t) ? "لا" : "حسب نوعه"}</span> : (
+                    <select style={inp} value={g(t, "deducts_balance") ? "1" : "0"} onChange={e => s(t, "deducts_balance", e.target.value === "1")}>
+                      <option value="1">نعم</option><option value="0">لا</option>
+                    </select>)}</td>
+                  <td style={td}>{locked ? "-" : <input type="number" min="0" step="0.5" style={inp} placeholder="بدون حد" value={g(t, "yearly_limit")} onChange={e => s(t, "yearly_limit", e.target.value)} />}</td>
+                  <td style={td}>{locked ? "-" : <input type="checkbox" checked={!!g(t, "requires_attachment")} onChange={e => s(t, "requires_attachment", e.target.checked)} style={{ width: 18, height: 18 }} />}</td>
+                  <td style={td}>{usedCount(t)}</td>
+                  <td style={td}>
+                    <button disabled={!dirty || busy} onClick={() => save(t)} style={{ background: dirty ? "#059669" : "#cbd5e1", color: "white", border: "none", borderRadius: 8, padding: "6px 12px", fontWeight: 800, fontSize: 12, cursor: dirty ? "pointer" : "default", marginLeft: 6 }}>حفظ</button>
+                    {!locked && <button disabled={busy} onClick={() => remove(t)} style={{ background: "#fee2e2", color: "#dc2626", border: "none", borderRadius: 8, padding: "6px 10px", fontWeight: 800, fontSize: 12, cursor: "pointer" }}><Trash2 size={14} /></button>}
+                  </td>
+                </tr>
+              );
+            })}
+            <tr style={{ background: "#f8fafc" }}>
+              <td style={td}><input style={inp} placeholder="نوع جديد..." value={nt.name} onChange={e => setNt({ ...nt, name: e.target.value })} /></td>
+              <td style={td}><input type="color" value={nt.color} onChange={e => setNt({ ...nt, color: e.target.value })} style={{ width: 40, height: 28, border: "none", background: "none" }} /></td>
+              <td style={td}><select style={inp} value={nt.deducts_balance ? "1" : "0"} onChange={e => setNt({ ...nt, deducts_balance: e.target.value === "1" })}><option value="1">نعم</option><option value="0">لا</option></select></td>
+              <td style={td}><input type="number" min="0" step="0.5" style={inp} placeholder="بدون حد" value={nt.yearly_limit} onChange={e => setNt({ ...nt, yearly_limit: e.target.value })} /></td>
+              <td style={td}><input type="checkbox" checked={nt.requires_attachment} onChange={e => setNt({ ...nt, requires_attachment: e.target.checked })} style={{ width: 18, height: 18 }} /></td>
+              <td style={td}>-</td>
+              <td style={td}><button disabled={busy} onClick={add} style={{ background: "#4f46e5", color: "white", border: "none", borderRadius: 8, padding: "6px 14px", fontWeight: 800, fontSize: 12, cursor: "pointer" }}>＋ إضافة</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div style={{ background: "white", borderRadius: 16, padding: "12px 16px", border: "1px solid #e2e8f0", display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+        <b style={{ fontSize: 14 }}>تقرير الأرصدة حسب النوع</b>
+        <select style={{ ...inp, width: "auto" }} value={year} onChange={e => setYear(Number(e.target.value))}>
+          {Array.from({ length: 6 }, (_, i) => new Date().getFullYear() - 3 + i).map(y => <option key={y} value={y}>{y}</option>)}
+        </select>
+        <select style={{ ...inp, width: "auto" }} value={deptF} onChange={e => setDeptF(e.target.value)}>
+          <option value="all">كل الأقسام</option>
+          {departments.map((d: any) => <option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+        <label style={{ fontSize: 12, fontWeight: 700, display: "flex", alignItems: "center", gap: 4 }}><input type="checkbox" checked={onlyUsed} onChange={e => setOnlyUsed(e.target.checked)} /> اللي استخدموا فقط</label>
+        <span style={{ marginRight: "auto", display: "flex", gap: 6 }}>
+          <button onClick={() => lpExcel(title, headers, [...rowsOut, totals])} style={{ background: "#059669", color: "white", border: "none", borderRadius: 8, padding: "7px 12px", fontWeight: 800, fontSize: 12, cursor: "pointer" }}>Excel</button>
+          <button onClick={() => lpPrint(title, headers, [...rowsOut, totals])} style={{ background: "#4f46e5", color: "white", border: "none", borderRadius: 8, padding: "7px 12px", fontWeight: 800, fontSize: 12, cursor: "pointer" }}>طباعة</button>
+        </span>
+      </div>
+      <div style={{ fontSize: 11, color: "#64748b", marginTop: -12 }}>الأيام المحسوبة: الإجازات المعتمدة فقط، حسب سنة تاريخ البداية. الأحمر = تجاوز الحد السنوي.</div>
+      <div className="bg-white rounded-[2rem] shadow-sm border overflow-x-auto">
+        {activeTypes.length === 0 ? <div style={{ padding: 24, textAlign: "center", color: "#94a3b8", fontWeight: 700 }}>لا توجد بيانات لهذه السنة. حدد حد سنوي لنوع أو سجّل إجازات بأنواعها.</div> : (
+          <table style={{ width: "100%", borderCollapse: "collapse", border: "2px solid #94a3b8" }}>
+            <thead><tr>{headers.map((h, i) => <th key={i} style={th}>{h}</th>)}</tr></thead>
+            <tbody>
+              {empRows.map((e: any) => (
+                <tr key={e.id}>
+                  <td style={{ ...td, textAlign: "right", fontWeight: 800 }}>{e.name}</td>
+                  <td style={td}>{e.code || ""}</td>
+                  <td style={td}>{departments.find((d: any) => String(d.id) === String(e.department_id))?.name || ""}</td>
+                  {activeTypes.map((t: any) => { const u = usedBy(e.id, t); const l = Number(t.yearly_limit || 0); const over = l > 0 && u > l; return <td key={t.id} style={{ ...td, background: over ? "#fee2e2" : "white", color: over ? "#b91c1c" : "#1e293b", fontWeight: over ? 900 : 600 }}>{cell(e, t)}</td>; })}
+                </tr>
+              ))}
+              <tr style={{ background: "#eef2ff" }}>{totals.map((v, i) => <td key={i} style={{ ...td, background: "#eef2ff", fontWeight: 900 }}>{v as any}</td>)}</tr>
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+};
+
+// ===== سلة المحذوفات =====
+const TrashScreen = ({ vacationTypes, reload }: any) => {
+  const [rows, setRows] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState("");
+  const [err, setErr] = useState("");
+  const th: any = { border: "1px solid #94a3b8", padding: "10px 8px", background: "#4f46e5", color: "white", fontWeight: 900, textAlign: "center", fontSize: 13, whiteSpace: "nowrap" };
+  const td: any = { border: "1px solid #94a3b8", padding: "8px", textAlign: "center", fontSize: 13, background: "white" };
+  const load = async () => {
+    setLoading(true); setErr("");
+    const { data, error }: any = await rawSupabase.rpc("app_trash_list", { p_token: getToken() });
+    if (error) setErr(/does not exist|function/i.test(error.message || "") ? "السلة لسه مش متفعلة: شغّل ملف 09_trash_bin.sql في Supabase." : "تعذر تحميل السلة: " + error.message);
+    setRows(Array.isArray(data) ? data : []);
+    setLoading(false);
+  };
+  useEffect(() => { load(); }, []);
+  const restore = async (r: any) => {
+    const extra = r.table_name === "employees" ? "\nهيرجع معاه كل طلباته وحركات رصيده الموجودة في السلة." : "";
+    if (!window.confirm("استعادة «" + r.label + "»؟" + extra)) return;
+    setBusy(r.id);
+    const { data, error }: any = await rawSupabase.rpc("app_trash_restore", { p_token: getToken(), p_id: r.id });
+    setBusy("");
+    if (error) {
+      const m = String(error.message || "");
+      return alert(m.includes("employee_missing") ? "استعد الموظف الأول، بعدين استعد إجازته." : m.includes("already_exists") ? "العنصر ده موجود بالفعل." : m.includes("duplicate") ? "تعذر الاستعادة: كود أو بيان مكرر موجود حاليًا (" + m + ")" : "تعذرت الاستعادة: " + m);
+    }
+    alert("✅ تمت الاستعادة (" + (data?.restored || 1) + " عنصر)");
+    await load(); reload();
+  };
+  const purge = async (r: any) => {
+    if (!window.confirm("حذف «" + r.label + "» نهائيًا من السلة؟ مفيش رجوع بعد كده.")) return;
+    setBusy(r.id);
+    const { error }: any = await rawSupabase.rpc("app_trash_purge", { p_token: getToken(), p_id: r.id });
+    setBusy("");
+    if (error) return alert("تعذر الحذف النهائي: " + error.message);
+    await load();
+  };
+  return (
+    <div style={{ width: "100%", boxSizing: "border-box" }} className="space-y-6">
+      <div className="flex justify-between items-center">
+        <h2 className="text-2xl font-black">🗑️ سلة المحذوفات</h2>
+        <button onClick={load} style={{ background: "#eef2ff", color: "#4f46e5", border: "none", borderRadius: 10, padding: "8px 14px", fontWeight: 800, cursor: "pointer" }}>تحديث</button>
+      </div>
+      <div style={{ background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 14, padding: "10px 14px", fontSize: 12, color: "#92400e", fontWeight: 700, lineHeight: 1.8 }}>
+        أي موظف أو إجازة/طلب يتحذف بيتحفظ هنا 60 يوم وبعدها يتمسح تلقائيًا. استعادة الإجازة بترجع السجل بس، ورصيد الموظف مابيتغيرش (لأن الحذف أصلًا ماكانش بيرجّع رصيد).
+        {" "}الطلبات اللي الموظف يسحبها بنفسه بتظهر هنا كمان.
+      </div>
+      {err && <div style={{ background: "#fef2f2", color: "#b91c1c", borderRadius: 12, padding: 12, fontWeight: 800 }}>{err}</div>}
+      <div className="bg-white rounded-[2rem] shadow-sm border overflow-x-auto">
+        <table style={{ width: "100%", borderCollapse: "collapse", border: "2px solid #94a3b8" }}>
+          <thead><tr><th style={th}>النوع</th><th style={th}>العنصر</th><th style={th}>تفاصيل</th><th style={th}>حذفه</th><th style={th}>تاريخ الحذف</th><th style={th}>إجراءات</th></tr></thead>
+          <tbody>
+            {loading && <tr><td colSpan={6} style={{ ...td, color: "#94a3b8" }}>جاري التحميل...</td></tr>}
+            {!loading && rows.length === 0 && <tr><td colSpan={6} style={{ ...td, color: "#94a3b8", fontWeight: 700 }}>السلة فاضية ✅</td></tr>}
+            {rows.map(r => {
+              const vt = vacationTypes.find((t: any) => String(t.id) === String(r.details?.vacation_type_id));
+              const det = r.table_name === "employees" ? "رصيد " + (r.details?.balance ?? "-") : [vt?.name, r.details?.status].filter(Boolean).join(" · ");
+              return (
+                <tr key={r.id}>
+                  <td style={td}>{r.table_name === "employees" ? "👤 موظف" : "📅 إجازة/طلب"}</td>
+                  <td style={{ ...td, textAlign: "right", fontWeight: 800 }}>{r.label}</td>
+                  <td style={td}>{det}</td>
+                  <td style={td}>{r.deleted_by || "-"}</td>
+                  <td style={td}>{String(r.deleted_at || "").replace("T", " ").slice(0, 16)}</td>
+                  <td style={td}>
+                    <button disabled={busy === r.id} onClick={() => restore(r)} style={{ background: "#059669", color: "white", border: "none", borderRadius: 8, padding: "6px 12px", fontWeight: 800, fontSize: 12, cursor: "pointer", marginLeft: 6 }}>↩️ استعادة</button>
+                    <button disabled={busy === r.id} onClick={() => purge(r)} style={{ background: "#fee2e2", color: "#dc2626", border: "none", borderRadius: 8, padding: "6px 10px", fontWeight: 800, fontSize: 12, cursor: "pointer" }}>حذف نهائي</button>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+};
+
+// ===== فحص سلامة البيانات (قراءة فقط: بيكشف ومابيعدّلش حاجة) =====
+const IntegrityScreen = ({ employees, requests, vacationTypes, departments, onGoEmployees, onGoRequests }: any) => {
+  const [sev, setSev] = useState("all");
+  const today = getLocalISODate();
+  const empById: Record<string, any> = {}; employees.forEach((e: any) => { empById[String(e.id)] = e; });
+  const typeById: Record<string, any> = {}; vacationTypes.forEach((t: any) => { typeById[String(t.id)] = t; });
+  const deptIds = new Set(departments.map((d: any) => String(d.id)));
+  type Finding = { sev: "high" | "mid" | "low"; cat: string; who: string; msg: string; go: "emp" | "req" };
+  const out: Finding[] = [];
+  const add = (sv: Finding["sev"], cat: string, who: string, msg: string, go: Finding["go"] = "emp") => out.push({ sev: sv, cat, who, msg, go });
+  const active = employees.filter((e: any) => !e.archived);
+  const codeCount: Record<string, number> = {};
+  active.forEach((e: any) => { const c = String(e.code ?? "").trim(); if (c) codeCount[c] = (codeCount[c] || 0) + 1; });
+  active.forEach((e: any) => {
+    const nm = e.name || "(بدون اسم)";
+    if (Number(e.balance) < 0) add("high", "رصيد", nm, "الرصيد سالب (" + e.balance + " يوم)");
+    if (e.balance === null || e.balance === undefined || e.balance === "" || Number.isNaN(Number(e.balance))) add("high", "رصيد", nm, "الرصيد فاضي أو غير رقمي");
+    if (!String(e.code ?? "").trim()) add("high", "بيانات", nm, "بدون كود (مش هيعرف يدخل البوابة)");
+    else if (codeCount[String(e.code).trim()] > 1) add("high", "بيانات", nm, "الكود " + e.code + " مكرر عند " + codeCount[String(e.code).trim()] + " موظفين");
+    if (!e.department_id) add("mid", "بيانات", nm, "بدون قسم");
+    else if (!deptIds.has(String(e.department_id))) add("mid", "بيانات", nm, "القسم المسجل له غير موجود");
+    if (e.status === "إجازة") {
+      if (!e.return_date) add("mid", "حالة", nm, "حالته إجازة وبدون تاريخ عودة");
+      else if (String(e.return_date).slice(0, 10) < today) add("mid", "حالة", nm, "حالته إجازة وتاريخ العودة (" + String(e.return_date).slice(0, 10) + ") عدّى — سجّل عودته");
+    }
+    if (e.leave_start_date && e.return_date && String(e.return_date).slice(0, 10) < String(e.leave_start_date).slice(0, 10)) add("mid", "تواريخ", nm, "تاريخ العودة قبل بداية الإجازة");
+  });
+  const apprByEmp: Record<string, any[]> = {};
+  requests.forEach((r: any) => {
+    const emp = empById[String(r.employee_id)];
+    const nm = r.employee_name || emp?.name || "(مجهول)";
+    if (!emp) { add("high", "إجازات", nm, "طلب يخص موظف غير موجود (سجل يتيم) — بتاريخ " + String(r.start_date || "").slice(0, 10), "req"); return; }
+    if (r.vacation_type_id && !typeById[String(r.vacation_type_id)]) add("mid", "إجازات", nm, "نوع الإجازة غير موجود (طلب " + String(r.start_date || "").slice(0, 10) + ")", "req");
+    if (!r.vacation_type_id) add("low", "إجازات", nm, "طلب بدون نوع إجازة (" + String(r.start_date || "").slice(0, 10) + ")", "req");
+    if (!r.start_date) add("high", "إجازات", nm, "طلب بدون تاريخ بداية", "req");
+    const d = Number(r.days);
+    if (!(d > 0)) add("high", "إجازات", nm, "عدد أيام غير صالح (" + r.days + ") في طلب " + String(r.start_date || "").slice(0, 10), "req");
+    else if (d > 120) add("mid", "إجازات", nm, "إجازة طويلة جدًا (" + d + " يوم) بتاريخ " + String(r.start_date || "").slice(0, 10), "req");
+    if ((r.status === "pending" || r.status === "dept_approved") && r.created_at && (Date.now() - new Date(r.created_at).getTime()) > 7 * 86400000) add("low", "طلبات", nm, "طلب معلّق من أكتر من 7 أيام (" + String(r.start_date || "").slice(0, 10) + ")", "req");
+    if (r.status === "approved") {
+      const t = typeById[String(r.vacation_type_id)];
+      if (!isRestVacationType(t) && !isMissionVacationType(t)) (apprByEmp[String(r.employee_id)] = apprByEmp[String(r.employee_id)] || []).push(r);
+      if (t?.requires_attachment && !attStore.meta.some(m => String(m.request_id) === String(r.id))) add("low", "مستندات", nm, "إجازة «" + t.name + "» بتاريخ " + String(r.start_date || "").slice(0, 10) + " بدون مستند مرفق", "req");
+    }
+  });
+  Object.keys(apprByEmp).forEach(id => {
+    const list = apprByEmp[id].filter(r => r.start_date && Number(r.days) > 0 && !r.actual_return_date).map(r => {
+      const st = String(r.effective_start_date || r.start_date).slice(0, 10);
+      return { r, st, back: lpAdd(st, Math.ceil(Number(r.days))) };
+    }).sort((a, b) => a.st.localeCompare(b.st));
+    for (let i = 1; i < list.length; i++) {
+      if (list[i].st < list[i - 1].back) add("high", "تعارض", empById[id]?.name || "", "إجازتان متداخلتان: " + list[i - 1].st + " (" + list[i - 1].r.days + " يوم) و" + list[i].st + " (" + list[i].r.days + " يوم)", "req");
+    }
+    const keys: Record<string, number> = {};
+    apprByEmp[id].forEach(r => { const k = String(r.start_date).slice(0, 10) + "|" + r.days + "|" + r.vacation_type_id; keys[k] = (keys[k] || 0) + 1; });
+    Object.keys(keys).forEach(k => { if (keys[k] > 1) add("mid", "تكرار", empById[id]?.name || "", "إجازة مكررة " + keys[k] + " مرات: " + k.split("|")[0] + " (" + k.split("|")[1] + " يوم)", "req"); });
+  });
+  const order: any = { high: 0, mid: 1, low: 2 };
+  out.sort((a, b) => order[a.sev] - order[b.sev] || a.cat.localeCompare(b.cat, "ar"));
+  const shown = out.filter(f => sev === "all" || f.sev === sev);
+  const cnt = (s: string) => out.filter(f => f.sev === s).length;
+  const sevLabel: any = { high: "🔴 مهم", mid: "🟠 متوسط", low: "🟡 للعلم" };
+  const sevBg: any = { high: "#fee2e2", mid: "#ffedd5", low: "#fef9c3" };
+  const th: any = { border: "1px solid #94a3b8", padding: "10px 8px", background: "#4f46e5", color: "white", fontWeight: 900, textAlign: "center", fontSize: 13, whiteSpace: "nowrap" };
+  const td: any = { border: "1px solid #94a3b8", padding: "8px", textAlign: "center", fontSize: 13 };
+  return (
+    <div style={{ width: "100%", boxSizing: "border-box" }} className="space-y-6">
+      <div className="flex justify-between items-center flex-wrap gap-2">
+        <h2 className="text-2xl font-black">🩺 فحص سلامة البيانات</h2>
+        <span style={{ display: "flex", gap: 6 }}>
+          <button onClick={() => lpExcel("فحص سلامة البيانات", ["الأهمية", "التصنيف", "الموظف", "الملاحظة"], shown.map(f => [sevLabel[f.sev], f.cat, f.who, f.msg]))} style={{ background: "#059669", color: "white", border: "none", borderRadius: 10, padding: "8px 14px", fontWeight: 800, cursor: "pointer" }}>Excel</button>
+          <button onClick={() => lpPrint("فحص سلامة البيانات", ["الأهمية", "التصنيف", "الموظف", "الملاحظة"], shown.map(f => [sevLabel[f.sev], f.cat, f.who, f.msg]))} style={{ background: "#4f46e5", color: "white", border: "none", borderRadius: 10, padding: "8px 14px", fontWeight: 800, cursor: "pointer" }}>طباعة</button>
+        </span>
+      </div>
+      <div style={{ background: out.length ? "#fffbeb" : "#f0fdf4", border: "1px solid " + (out.length ? "#fde68a" : "#bbf7d0"), borderRadius: 14, padding: "10px 14px", fontSize: 13, fontWeight: 800, color: out.length ? "#92400e" : "#166534" }}>
+        {out.length === 0 ? "✅ مفيش مشاكل ظاهرة في البيانات الحالية." : "لقيت " + out.length + " ملاحظة. الفحص للقراءة فقط ومابيغيّرش أي بيانات؛ صلّح اللي يخصك من الشاشات المعتادة."}
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        {[["all", "الكل (" + out.length + ")"], ["high", "🔴 مهم (" + cnt("high") + ")"], ["mid", "🟠 متوسط (" + cnt("mid") + ")"], ["low", "🟡 للعلم (" + cnt("low") + ")"]].map(([k, l]) => (
+          <button key={k} onClick={() => setSev(k)} style={{ padding: "7px 14px", borderRadius: 99, border: "1px solid " + (sev === k ? "#4f46e5" : "#cbd5e1"), background: sev === k ? "#4f46e5" : "white", color: sev === k ? "white" : "#334155", fontWeight: 800, fontSize: 12, cursor: "pointer" }}>{l}</button>
+        ))}
+      </div>
+      <div className="bg-white rounded-[2rem] shadow-sm border overflow-x-auto">
+        <table style={{ width: "100%", borderCollapse: "collapse", border: "2px solid #94a3b8" }}>
+          <thead><tr><th style={th}>الأهمية</th><th style={th}>التصنيف</th><th style={th}>الموظف</th><th style={th}>الملاحظة</th><th style={th}>اذهب إلى</th></tr></thead>
+          <tbody>
+            {shown.length === 0 && <tr><td colSpan={5} style={{ ...td, color: "#94a3b8", fontWeight: 700 }}>لا توجد نتائج</td></tr>}
+            {shown.map((f, i) => (
+              <tr key={i} style={{ background: "white" }}>
+                <td style={{ ...td, background: sevBg[f.sev], fontWeight: 800 }}>{sevLabel[f.sev]}</td>
+                <td style={td}>{f.cat}</td>
+                <td style={{ ...td, textAlign: "right", fontWeight: 800 }}>{f.who}</td>
+                <td style={{ ...td, textAlign: "right" }}>{f.msg}</td>
+                <td style={td}><button onClick={f.go === "emp" ? onGoEmployees : onGoRequests} style={{ background: "#eef2ff", color: "#4f46e5", border: "none", borderRadius: 8, padding: "5px 10px", fontWeight: 800, fontSize: 12, cursor: "pointer" }}>{f.go === "emp" ? "الموظفين" : "الطلبات"}</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+};
+
 const VacationManagementSystem = () => {
   // ========== STATES ==========
   const [employees, setEmployees] = useState<any[]>([]);
@@ -2136,6 +2653,16 @@ const VacationManagementSystem = () => {
   const [loading, setLoading] = useState(true);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null);
   const [activeTab, setActiveTab] = useState("dashboard");
+  const [showArchive, setShowArchive] = useState(false);
+  // الموظفون النشطون (غير المؤرشفين): هم فقط من يظهرون في الخطة والتنبيهات والعدادات.
+  // المؤرشف تبقى كل سجلاته ورصيده محفوظة ويظهر فقط في شاشة الأرشيف وسجلاته التاريخية.
+  const activeEmployees = useMemo(() => employees.filter(e => !e.archived), [employees]);
+  // مرفقات الإجازات (بيانات وصفية فقط؛ محتوى الملف بيتحمّل عند الفتح)
+  const [attachMeta, setAttachMeta] = useState<any[]>([]);
+  const [attachTarget, setAttachTarget] = useState<any>(null);
+  const [directFiles, setDirectFiles] = useState<File[]>([]);
+  const [newReqFiles, setNewReqFiles] = useState<File[]>([]);
+  attStore.meta = attachMeta; attStore.open = (t: any) => setAttachTarget(t);
   const [currentView, setCurrentView] = useState("login");
   const [currentUser, setCurrentUser] = useState<any>(null);
   const [currentPermissions, setCurrentPermissions] = useState<any[]>([]);
@@ -2252,6 +2779,7 @@ const VacationManagementSystem = () => {
   const [newHoliday, setNewHoliday] = useState({ name: "", date: "", is_recurring: false });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showDirectVacModal, setShowDirectVacModal] = useState(false);
+  useEffect(() => { if (!showDirectVacModal) setDirectFiles([]); }, [showDirectVacModal]);
   const [directVacForm, setDirectVacForm] = useState({ employee_id: "", days: 1, start_date: "", notes: "", vacation_type_id: "" });
   const directVacationSubmittingRef = React.useRef(false);
   const [vacSearch2, setVacSearch2] = useState("");
@@ -2755,6 +3283,10 @@ const VacationManagementSystem = () => {
       if (integrationData) setNotificationIntegrations(integrationData);
       if (Array.isArray(seasonalImageData)) setSeasonalLoginImages(seasonalImageData);
       if (Array.isArray(categoryData)) setWorkTimeCategories(categoryData);
+      try {
+        const { data: attRows, error: attErr }: any = await supabase.from("leave_attachments").select("id,request_id,employee_id,file_name,mime_type,size_bytes,created_at,uploaded_by").order("created_at", { ascending: false });
+        if (!attErr && Array.isArray(attRows)) setAttachMeta(attRows);
+      } catch (attEx) { console.warn("attachments", attEx); }
       setLastUpdatedAt(new Date());
 
       if (currentUser && currentView === "employee") {
@@ -2795,7 +3327,7 @@ const VacationManagementSystem = () => {
   // إشعار العودة المستحقة: يظهر في مركز الإشعارات، ويمكن إرساله للمتصفح مرة واحدة لكل طلب.
   useEffect(() => {
     if (currentView !== "admin") return;
-    const dueReturnNotifs = getDueReturnNotifications(employees, requests, vacationTypes);
+    const dueReturnNotifs = getDueReturnNotifications(activeEmployees, activeScopedRequests, vacationTypes);
     dueReturnNotifs.forEach(notif => {
       if (returnDueNotifiedRef.current.has(notif.id)) return;
       returnDueNotifiedRef.current.add(notif.id);
@@ -2991,11 +3523,12 @@ const VacationManagementSystem = () => {
         if (last) return last;
         return emp.created_at ? monthStartKey(new Date(emp.created_at)) : firstDayOfMonth;
       };
-      const needsBaseline = employees.filter(emp => !emp.last_balance_update && accrualBaseline(emp) >= firstDayOfMonth);
+      const needsBaseline = employees.filter(emp => !emp.archived && !emp.last_balance_update && accrualBaseline(emp) >= firstDayOfMonth);
       await Promise.all(needsBaseline.map(emp => Promise.resolve(supabase.from("employees").update({ last_balance_update: firstDayOfMonth }).eq("id", emp.id))));
 
       // فلتر الموظفين المحتاجين تحديث فقط
       const toUpdate = employees.filter(emp =>
+        !emp.archived &&
         emp.monthly_balance > 0 &&
         accrualBaseline(emp) < firstDayOfMonth
       );
@@ -3060,7 +3593,7 @@ const VacationManagementSystem = () => {
 
   // ========== STATISTICS ==========
   const stats = useMemo(() => {
-    const totalEmployees = employees.length;
+    const totalEmployees = activeEmployees.length;
     const pendingRequests = requests.filter(r => r.status === "pending").length;
     const approvedThisMonth = requests.filter(r => {
       const reqDate = new Date(r.created_at);
@@ -3068,16 +3601,16 @@ const VacationManagementSystem = () => {
       return r.status === "approved" && reqDate.getMonth() === now.getMonth() && reqDate.getFullYear() === now.getFullYear();
     }).length;
     // الحالة مباشرة من DB
-    const onVacationNow = employees.filter(e => e.status === "إجازة").length;
-    const atWorkNow = employees.filter(e => e.status !== "إجازة").length;
-    const avgBalance = employees.length > 0
-      ? (employees.reduce((sum, e) => sum + Number(e.balance), 0) / employees.length).toFixed(1) : 0;
+    const onVacationNow = activeEmployees.filter(e => e.status === "إجازة").length;
+    const atWorkNow = activeEmployees.filter(e => e.status !== "إجازة").length;
+    const avgBalance = activeEmployees.length > 0
+      ? (activeEmployees.reduce((sum, e) => sum + Number(e.balance), 0) / activeEmployees.length).toFixed(1) : 0;
     const totalVacationDays = requests.filter(r => r.status === "approved").reduce((sum, r) => sum + Number(r.days), 0);
     return { totalEmployees, pendingRequests, approvedThisMonth, onVacationNow, atWorkNow, avgBalance, totalVacationDays };
   }, [employees, requests]);
 
-  const topBalances = useMemo(() => [...employees].sort((a, b) => b.balance - a.balance).slice(0, 5), [employees]);
-  const lowBalances = useMemo(() => [...employees].sort((a, b) => a.balance - b.balance).slice(0, 5), [employees]);
+  const topBalances = useMemo(() => [...activeEmployees].sort((a, b) => b.balance - a.balance).slice(0, 5), [activeEmployees]);
+  const lowBalances = useMemo(() => [...activeEmployees].sort((a, b) => a.balance - b.balance).slice(0, 5), [activeEmployees]);
   const comingBackSoon = useMemo(() => {
     const today = new Date().toISOString().split("T")[0];
     return requests.filter(r => r.status === "approved")
@@ -3091,7 +3624,7 @@ const VacationManagementSystem = () => {
   })), [requests, vacationTypes]);
 
   const vacationByDepartment = useMemo(() => departments.map(dept => {
-    const deptEmps = employees.filter(e => e.department_id === dept.id);
+    const deptEmps = activeEmployees.filter(e => e.department_id === dept.id);
     const deptReqs = requests.filter(r => deptEmps.some(e => e.id === r.employee_id) && r.status === "approved");
     return { name: dept.name, count: deptReqs.length, days: deptReqs.reduce((s, r) => s + Number(r.days), 0), employees: deptEmps.length };
   }), [employees, departments, requests]);
@@ -3118,7 +3651,7 @@ const VacationManagementSystem = () => {
   };
   const loginErrorMessage = (error: any) => {
     const m = String(error?.message || "");
-    if (m.includes("locked")) return "تم قفل الدخول مؤقتًا بسبب محاولات كثيرة خاطئة. حاول بعد 15 دقيقة ⏳";
+    if (m.includes("locked")) return "تم قفل الدخول مؤقتًا بسبب محاولات كثيرة خاطئة. حاول بعد قليل (من 5 دقايق لعدة ساعات حسب عدد مرات القفل) ⏳";
     if (m.includes("no_pin")) return "لم يتم تعيين رقم PIN لهذا الحساب. يرجى التواصل مع الإدارة ❌";
     return "تعذر تسجيل الدخول، تأكد من الاتصال وحاول مرة أخرى ❌";
   };
@@ -3157,7 +3690,7 @@ const VacationManagementSystem = () => {
     const { data: pinOk, error } = await rawSupabase.rpc("app_change_pin", { p_token: getToken(), p_old: oldPin, p_new: newPin });
     setChangePinLoading(false);
     if (!error && !pinOk) { alert("PIN الحالي غير صحيح ❌"); return; }
-    if (error && String(error.message).includes("locked")) { alert("محاولات كثيرة خاطئة. حاول بعد 15 دقيقة ⏳"); return; }
+    if (error && String(error.message).includes("locked")) { alert("محاولات كثيرة خاطئة. تم قفل المحاولات مؤقتًا، حاول بعد قليل ⏳"); return; }
     if (error) { alert("حدث خطأ أثناء التحديث ❌"); return; }
     setShowChangePinModal(false);
     setChangePinForm({ oldPin: "", newPin: "", confirmPin: "" });
@@ -3472,7 +4005,7 @@ const VacationManagementSystem = () => {
   };
 
   const exportDetailedReport = () => {
-    const reportData = employees.map(emp => {
+    const reportData = activeEmployees.map(emp => {
       const empRequests = requests.filter(r => r.employee_id === emp.id && r.status === "approved");
       const totalVacDays = empRequests.reduce((sum, r) => sum + Number(r.days), 0);
       const dept = departments.find(d => d.id === emp.department_id);
@@ -3574,6 +4107,41 @@ const VacationManagementSystem = () => {
     }
   };
 
+  // أرشفة موظف: تخفيه من القوائم والخطة والتنبيهات والعدادات مع بقاء كل سجلاته ورصيده — ويمكن استعادته في أي وقت
+  const handleArchiveEmployee = async (id: string) => {
+    if (!requirePermission("employees", "can_edit")) return;
+    const emp = employees.find(e => e.id === id);
+    if (!emp) return;
+    if (!window.confirm(`أرشفة الموظف ${emp.name}؟\nسيختفي من القوائم والخطة والتنبيهات والعدادات، وتبقى كل سجلاته ورصيده محفوظة، ويمكنك استعادته من شاشة الأرشيف في أي وقت.`)) return;
+    try {
+      const { error } = await supabase.from("employees").update({ archived: true }).eq("id", id);
+      if (error) throw error;
+      await logAction("archive", "employees", id, emp);
+      setSelectedEmployeeIds(prev => prev.filter(x => x !== String(id)));
+      await fetchData();
+      showSuccess("تمت أرشفة الموظف 📦");
+    } catch (error: any) {
+      alert("تعذرت أرشفة الموظف: " + (error?.message || "تأكد من تشغيل ملف SQL الخاص بالأرشفة في Supabase أولاً"));
+    }
+  };
+
+  // استعادة موظف من الأرشيف بنفس رصيده وسجلاته
+  const handleRestoreEmployee = async (id: string) => {
+    if (!requirePermission("employees", "can_edit")) return;
+    const emp = employees.find(e => e.id === id);
+    if (!emp) return;
+    if (!window.confirm(`استعادة الموظف ${emp.name} من الأرشيف؟\nسيعود للقوائم والخطة والتنبيهات برصيده المحفوظ.`)) return;
+    try {
+      const { error } = await supabase.from("employees").update({ archived: false }).eq("id", id);
+      if (error) throw error;
+      await logAction("restore", "employees", id, emp);
+      await fetchData();
+      showSuccess("تمت استعادة الموظف ✅");
+    } catch (error: any) {
+      alert("تعذرت استعادة الموظف: " + (error?.message || "حدث خطأ غير متوقع"));
+    }
+  };
+
   const handleUpdateEmployee = async () => {
     if (!requirePermission("employees", "can_edit")) return;
     const oldData = employees.find(e => e.id === editingEmp.id);
@@ -3638,13 +4206,21 @@ const VacationManagementSystem = () => {
       const approvedVacationType = vacationTypes.find(vt => String(vt.id) === String(currentRequest.vacation_type_id));
       const isRestDay = isRestVacationType(approvedVacationType);
       const isMissionDay = isMissionVacationType(approvedVacationType);
-      if (!isMissionDay && Number(emp.balance) < Number(days)) {
+      const isNoDeduct = typeNoDeduct(approvedVacationType);
+      if (!isNoDeduct && Number(emp.balance) < Number(days)) {
         alert("رصيد الموظف غير كاف (" + emp.balance + " يوم متاح)");
         setShowApprovalModal(false); return;
       }
       const effectiveStart = currentRequest.effective_start_date || currentRequest.start_date || getActualStartDate(currentRequest.departure_date || currentRequest.start_date, currentRequest.departure_time || "actual");
       const { back: backDate } = getCalculatedDates(effectiveStart, days);
       const todayStr = getLocalISODate();
+      {
+        const qMsg = typeQuotaMessage(approvedVacationType, emp, requests, effectiveStart, days, id);
+        if (qMsg && !window.confirm(qMsg + "\n\n(للعلم، تقدر تكمل) هل تريد الموافقة؟")) return;
+        if (approvedVacationType?.requires_attachment && !attachMeta.some((m: any) => String(m.request_id) === String(id))) {
+          if (!window.confirm("نوع «" + approvedVacationType.name + "» مطلوب له مستند (مثل تقرير طبي) ولا يوجد مرفق على الطلب.\n\nهل تريد الموافقة بدون مستند؟")) return;
+        }
+      }
       const empUpdatePayload: any = isMissionDay
         ? {
             // «مأمورية»: لا تخصم رصيد ولا تغيّر حالة الموظف ولا تواريخه.
@@ -3660,7 +4236,7 @@ const VacationManagementSystem = () => {
             return_date: emp.return_date || null,
           }
         : {
-            balance: Number(emp.balance) - Number(days),
+            balance: isNoDeduct ? Number(emp.balance) : Number(emp.balance) - Number(days),
             return_date: backDate,
             leave_start_date: effectiveStart,
           };
@@ -3812,8 +4388,8 @@ const VacationManagementSystem = () => {
     const typeChanged = String(newTypeId || "") !== String(req.vacation_type_id || "");
 
     // الرصيد: «مأمورية» لا تخصم، وغيرها (حتى الراحة) تخصم عدد أيامها
-    const oldDeduct = isMissionVacationType(oldType) ? 0 : oldDays;
-    const newDeduct = isMissionVacationType(newType) ? 0 : newDays;
+    const oldDeduct = typeNoDeduct(oldType) ? 0 : oldDays;
+    const newDeduct = typeNoDeduct(newType) ? 0 : newDays;
     const balanceDiff = newDeduct - oldDeduct;
     if (isApproved && emp && balanceDiff > 0 && Number(emp.balance) < balanceDiff) {
       alert("رصيد الموظف غير كاف لزيادة الأيام (المتاح " + emp.balance + " يوم، المطلوب زيادة " + balanceDiff + " يوم)");
@@ -3973,7 +4549,7 @@ const VacationManagementSystem = () => {
     const days = Math.ceil((new Date(actualReturn).getTime() - new Date(originalBack).getTime()) / 86400000);
     if (!days || days <= 0) return alert(`تاريخ العودة الفعلي لازم يكون بعد تاريخ العودة المخطط (${formatDate(originalBack)})`);
     const chosenType = vacationTypes.find(vt => String(vt.id) === String(latenessForm.vacation_type_id));
-    const isMissionDay = isMissionVacationType(chosenType);
+    const isMissionDay = typeNoDeduct(chosenType);
 
     // 1) إغلاق الطلب الأصلي عند تاريخ عودته المخطط أصلاً؛ الأيام الزيادة بقت طلبًا مستقلًا.
     const { error: closeError } = await supabase.from("vacation_requests").update({
@@ -4080,8 +4656,8 @@ const VacationManagementSystem = () => {
         const oldType = vacationTypes.find((vt: any) => String(vt.id) === String(target.vacation_type_id));
         const newTypeId = editReturnForm.vacation_type_id || target.vacation_type_id;
         const newType = vacationTypes.find((vt: any) => String(vt.id) === String(newTypeId));
-        const oldDeduct = isMissionVacationType(oldType) ? 0 : Number(target.days || 0);
-        const newDeduct = isMissionVacationType(newType) ? 0 : newDays;
+        const oldDeduct = typeNoDeduct(oldType) ? 0 : Number(target.days || 0);
+        const newDeduct = typeNoDeduct(newType) ? 0 : newDays;
         balanceDelta = oldDeduct - newDeduct;
         const balBefore = Number(emp.balance);
         const ok = await applyRequestEdit(target, { start_date: tStart, days: newDays, vacation_type_id: newTypeId, reason: "تعديل سجل العودة" + (reasonText ? " - " + reasonText : "") });
@@ -4098,7 +4674,7 @@ const VacationManagementSystem = () => {
         if (newActual < normalizeDateKey(req.start_date)) { alert("تاريخ العودة قبل بداية الإجازة"); return; }
         before = { request_id: req.id, actual_return_date: oldActual, lateness_days: oldLate, balance: Number(emp.balance) };
         if (typeChosen && newLate > 0) {
-          const deduct = isMissionVacationType(typeChosen) ? 0 : newLate;
+          const deduct = typeNoDeduct(typeChosen) ? 0 : newLate;
           balanceDelta = oldLate - deduct;
           const { error: e1 } = await supabase.from("vacation_requests").update({ actual_return_date: planned, lateness_days: 0, admin_notes: noteBase + ": أيام التأخير (" + newLate + ") اتصنفت كـ" + typeChosen.name + (reasonText ? " - السبب: " + reasonText : "") + keepOld }).eq("id", req.id);
           if (e1) { alert("تعذر تعديل الطلب: " + e1.message); return; }
@@ -4142,9 +4718,25 @@ const VacationManagementSystem = () => {
   };
 
   // ========== EMPLOYEE PORTAL ==========
+  // سحب الطلب: متاح للموظف طالما الطلب لسه معلّق (السيرفر بيرفض لو الإدارة بدأت معالجته). الطلب المسحوب بيروح سلة المحذوفات.
+  const handleWithdrawRequest = async (req: any) => {
+    if (!window.confirm("سحب طلب الإجازة بتاريخ " + formatDate(req.start_date) + " (" + req.days + " يوم)؟\nالطلب هيتشال من قائمة الإدارة.")) return;
+    const { data: gone, error } = await supabase.from("vacation_requests").delete().eq("id", req.id);
+    if (error) return alert("تعذر سحب الطلب: " + error.message);
+    if (!Array.isArray(gone) || gone.length === 0) { alert("الطلب اتعالج بالفعل من الإدارة ومينفعش يتسحب. كلّم المسؤول."); fetchData(); return; }
+    logAction("withdraw", "vacation_requests", req.id, req, null);
+    await fetchData();
+    showSuccess("✅ تم سحب الطلب");
+  };
   const submitVacationRequest = async () => {
     if (!newRequest.start_date) return alert("حدد تاريخ البداية");
     if (!newRequest.vacation_type_id) return alert("اختر نوع الإجازة");
+    {
+      const selType = vacationTypes.find(vt => String(vt.id) === String(newRequest.vacation_type_id));
+      const qMsg = typeQuotaMessage(selType, { id: currentUser.id, name: currentUser.name }, requests, newRequest.start_date, newRequest.days);
+      if (qMsg && !window.confirm(qMsg + "\n\nالإدارة هي اللي بتقرر. هل تريد إرسال الطلب؟")) return;
+      if (selType?.requires_attachment && newReqFiles.length === 0 && !window.confirm("نوع «" + selType.name + "» مطلوب له مستند (مثل تقرير طبي) ولم تختر مرفقًا.\nتقدر تضيفه بعد الإرسال من زر 📎 في طلباتي. هل تريد الإرسال؟")) return;
+    }
 
     // ===== منع الطلب المكرر =====
     const pendingReq = requests.find(r =>
@@ -4215,15 +4807,22 @@ const VacationManagementSystem = () => {
 
     setIsSubmitting(true);
 
-    const { error } = await supabase.from("vacation_requests").insert([{
+    const { data: insReq, error } = await supabase.from("vacation_requests").insert([{
       employee_id: currentUser.id, employee_name: currentUser.name,
       start_date: actualStartDate,
       departure_date: newRequest.start_date,
       departure_time: newRequest.departure_time,
       days: newRequest.days,
       notes: newRequest.notes, vacation_type_id: newRequest.vacation_type_id, status: "pending",
-    }]);
+    }]).select().maybeSingle();
     if (!error) {
+      if (newReqFiles.length > 0) {
+        if (insReq?.id) {
+          const upErrs = await uploadLeaveAttachments(newReqFiles, insReq.id, currentUser.id, currentUser.name);
+          if (upErrs.length) alert("تم إرسال الطلب، لكن تعذر رفع بعض المرفقات:\n" + upErrs.join("\n"));
+        } else alert("تم إرسال الطلب، لكن تعذر ربط المرفقات. أضفها من زر 📎 في طلباتي.");
+        setNewReqFiles([]);
+      }
       setNewRequest({ start_date: "", days: 1, notes: "", vacation_type_id: "", departure_time: "actual" });
       setIsSubmitting(false);
       fetchData();
@@ -4388,8 +4987,13 @@ const VacationManagementSystem = () => {
       const selectedVacationType = vacationTypes.find(vt => String(vt.id) === String(statusChangeForm.vacation_type_id));
       const isRestDay = isRestVacationType(selectedVacationType);
       const isMissionDay = isMissionVacationType(selectedVacationType);
-      if (!isMissionDay && days > 0 && Number(emp.balance) < days) {
+      const isNoDeduct = typeNoDeduct(selectedVacationType);
+      if (!isNoDeduct && days > 0 && Number(emp.balance) < days) {
         if (!window.confirm(`رصيد ${emp.name} (${emp.balance} يوم) أقل من المطلوب (${days} يوم).\nهل تريد المتابعة؟`)) return;
+      }
+      {
+        const qMsg = typeQuotaMessage(selectedVacationType, emp, requests, statusChangeForm.start_date || getLocalISODate(), days);
+        if (qMsg && !window.confirm(qMsg + "\n\n(للعلم، تقدر تكمل) هل تريد المتابعة؟")) return;
       }
       const effectiveStart = statusChangeForm.start_date || new Date().toISOString().split("T")[0];
       const todayStr = new Date().toISOString().split("T")[0];
@@ -4410,7 +5014,7 @@ const VacationManagementSystem = () => {
         : {
             leave_start_date: effectiveStart,
             return_date: statusChangeForm.start_date && days > 0 ? getCalculatedDates(effectiveStart, days).back : null,
-            ...(days > 0 ? { balance: Number(emp.balance) - days } : {}),
+            ...(days > 0 && !isNoDeduct ? { balance: Number(emp.balance) - days } : {}),
           };
       // الإجازة العادية تصبح إجازة عند بدايتها؛ «راحة» و«مأمورية» لا يغيّران الحالة أبدًا.
       if (!isRestDay && !isMissionDay && todayStr >= effectiveStart) manualPayload.status = "إجازة";
@@ -4479,6 +5083,7 @@ const VacationManagementSystem = () => {
     const selectedVacationType = vacationTypes.find(vt => String(vt.id) === String(directVacForm.vacation_type_id));
     const isRestDay = isRestVacationType(selectedVacationType);
     const isMissionDay = isMissionVacationType(selectedVacationType);
+    const isNoDeduct = typeNoDeduct(selectedVacationType);
 
     // منع إنشاء إجازة مباشرة متداخلة للموظف نفسه.
     const sameEmployeeOverlap = (isRestDay || isMissionDay) ? [] : requests.filter(req => {
@@ -4502,11 +5107,16 @@ const VacationManagementSystem = () => {
       && Number(req.days || 0) === days
       && String(req.vacation_type_id || "") === String(directVacForm.vacation_type_id || ""));
     if (exactDuplicate) return alert("هذه الإجازة موجودة بالفعل لهذا الموظف بنفس التاريخ والمدة والنوع، ولن يتم تكرارها ❌");
-    if (!isMissionDay && currentBalance < days) {
+    if (!isNoDeduct && currentBalance < days) {
       const proceed = window.confirm(`رصيد الموظف ${currentBalance} يوم، بينما الإجازة ${days} يوم. سيصبح الرصيد ${currentBalance - days} يوم. هل تريد المتابعة؟`);
       if (!proceed) return;
     }
 
+    {
+      const qMsg = typeQuotaMessage(selectedVacationType, emp, requests, effectiveStart, days);
+      if (qMsg && !window.confirm(qMsg + "\n\n(للعلم، تقدر تكمل) هل تريد المتابعة؟")) return;
+      if (selectedVacationType?.requires_attachment && directFiles.length === 0 && !window.confirm("نوع «" + selectedVacationType.name + "» مطلوب له مستند ولم تختر مرفقًا.\nتقدر تضيفه بعد الحفظ من زر 📎. هل تريد المتابعة؟")) return;
+    }
     const dept = departments.find(d => String(d.id) === String(emp.department_id));
     const departmentOverlap = (isRestDay || isMissionDay) ? [] : requests.filter(req => {
       if (String(req.employee_id) === String(emp.id) || req.actual_return_date) return false;
@@ -4525,7 +5135,7 @@ const VacationManagementSystem = () => {
     directVacationSubmittingRef.current = true;
     setIsSubmitting(true);
     const approvedAt = new Date().toISOString();
-    const { error: reqErr } = await supabase.from("vacation_requests").insert([{
+    const { data: insDirect, error: reqErr } = await supabase.from("vacation_requests").insert([{
       employee_id: emp.id,
       employee_name: emp.name,
       start_date: effectiveStart,
@@ -4539,7 +5149,7 @@ const VacationManagementSystem = () => {
       owner_approved_by: currentUser?.name || "الإدارة",
       owner_approved_at: approvedAt,
       direct_vacation_key: `${emp.id}|${effectiveStart}|${days}|${directVacForm.vacation_type_id}`,
-    }]);
+    }]).select().maybeSingle();
     if (reqErr) {
       setIsSubmitting(false);
       directVacationSubmittingRef.current = false;
@@ -4564,7 +5174,7 @@ const VacationManagementSystem = () => {
           return_date: emp.return_date || null,
         }
       : {
-          balance: currentBalance - days,
+          balance: isNoDeduct ? currentBalance : currentBalance - days,
           status: isCurrentlyOnLeave ? "إجازة" : "عمل",
           leave_start_date: isCurrentlyOnLeave || todayStr < effectiveStart ? effectiveStart : null,
           return_date: back,
@@ -4579,7 +5189,7 @@ const VacationManagementSystem = () => {
       return;
     }
 
-    if (!isMissionDay) {
+    if (!isNoDeduct) {
       const { error: balanceLogError } = await supabase.from("balance_updates").insert([{
         employee_id: emp.id,
         amount: -days,
@@ -4598,6 +5208,13 @@ const VacationManagementSystem = () => {
     setEmpSearchDirect("");
     setIsSubmitting(false);
     directVacationSubmittingRef.current = false;
+    if (directFiles.length > 0) {
+      if (insDirect?.id) {
+        const upErrs = await uploadLeaveAttachments(directFiles, insDirect.id, emp.id, currentUser?.name || "الإدارة");
+        if (upErrs.length) alert("تم حفظ الإجازة، لكن تعذر رفع بعض المرفقات:\n" + upErrs.join("\n"));
+      } else alert("تم حفظ الإجازة، لكن تعذر ربط المرفقات تلقائيًا. افتح الإجازة وأضفها من زر 📎.");
+      setDirectFiles([]);
+    }
     await fetchData();
     alert(isMissionDay
       ? `✅ تم تسجيل مأمورية ${emp.name} بنجاح!\nمن غير خصم من الرصيد، وحالة الموظف تظل عمل.`
@@ -4804,12 +5421,19 @@ const VacationManagementSystem = () => {
   };
 
   // Owner يرى الكل — مدير القسم يرى أقسامه
-  const scopedEmployees = isDeptMgr
+  // النطاق الكامل (نشط + مؤرشف) — للسجلات والطلبات حتى تبقى بيانات المؤرشف محفوظة
+  const scopedEmployeesAll = isDeptMgr
     ? employees.filter(e => myDeptIds.includes(String(e.department_id)))
     : employees;
+  // النطاق النشط فقط — للقوائم والخطة والعدادات والتنبيهات
+  const scopedEmployees = scopedEmployeesAll.filter(e => !e.archived);
   const scopedRequests = isDeptMgr
-    ? requests.filter(r => scopedEmployees.some(e => e.id === r.employee_id))
+    ? requests.filter(r => scopedEmployeesAll.some(e => e.id === r.employee_id))
     : requests;
+  // طلبات النشطين فقط — للوحة المتابعة وتنبيهات العودة
+  const activeScopedRequests = (() => { const ids = new Set(scopedEmployees.map(e => String(e.id))); return scopedRequests.filter(r => ids.has(String(r.employee_id))); })();
+  // المؤرشفون ضمن النطاق — لشاشة الأرشيف
+  const scopedArchivedEmployees = scopedEmployeesAll.filter(e => !!e.archived);
 
   // قائمة المناصب المتاحة (من الموظفين ضمن النطاق الحالي)
   const distinctPositions = useMemo(() => {
@@ -5120,7 +5744,7 @@ const VacationManagementSystem = () => {
       const { data: existingRows, error: existingError } = await supabase.from("attendance_records").select("*").eq("attendance_date", today);
       if (existingError) throw existingError;
       const existingByEmployee = new Map<string, any>((existingRows || []).map((row: any) => [String(row.employee_id), row]));
-      const allowedEmployees = currentUser.role === "dept_manager" ? employees.filter(employee => myDeptIds.includes(String(employee.department_id))) : employees;
+      const allowedEmployees = currentUser.role === "dept_manager" ? activeEmployees.filter(employee => myDeptIds.includes(String(employee.department_id))) : activeEmployees;
       const payloads = allowedEmployees.flatMap(employee => {
         const existing = existingByEmployee.get(String(employee.id));
         // السجل اليدوي له أولوية ولا يتم استبداله بالتسجيل الآلي.
@@ -5293,6 +5917,7 @@ const VacationManagementSystem = () => {
           تاريخ_التعيين: emp.hire_date || "-",
           تاريخ_العودة: emp.return_date || "-",
           الحالة: getEmployeeStatus(emp),
+          أرشيف: emp.archived ? "مؤرشف" : "نشط",
         })),
         requests: requests.map(req => ({
           الموظف: req.employee_name,
@@ -5737,6 +6362,9 @@ const VacationManagementSystem = () => {
               { id: "managers",    label: "مديرو الأقسام",   icon: ShieldCheck,     ownerOnly: true,  managerAllowed: false },
               { id: "admins",      label: "الادمن",          icon: Users,           ownerOnly: true,  managerAllowed: false },
               { id: "holidays",    label: "العطلات",          icon: CalendarDays,    ownerOnly: true,  managerAllowed: false },
+              { id: "leave_types", label: "أنواع الإجازات",   icon: Briefcase,       ownerOnly: true,  managerAllowed: false },
+              { id: "integrity",   label: "فحص البيانات",     icon: ShieldCheck,     ownerOnly: true,  managerAllowed: false },
+              { id: "trash",       label: "سلة المحذوفات",    icon: Trash2,          ownerOnly: true,  managerAllowed: false },
               { id: "history",     label: "السجل",            icon: History,         ownerOnly: false, managerAllowed: true  },
               { id: "active_vacations", label: "الإجازات الفعلية", icon: CheckCircle, ownerOnly: false, managerAllowed: true  },
               { id: "notifications_center", label: "الاشعارات",   icon: Bell,            ownerOnly: false, managerAllowed: false },
@@ -5768,7 +6396,7 @@ const VacationManagementSystem = () => {
                   <span style={{ marginRight:"auto", background:"#ef4444", color:"white", fontSize:"10px", padding:"1px 6px", borderRadius:"10px", fontWeight:"900" }}>{notifications.length}</span>
                 )}
                 {item.id === "notifications_center" && (() => {
-                  const dueReturnsCount = getDueReturnNotifications(employees, requests, vacationTypes).length;
+                  const dueReturnsCount = getDueReturnNotifications(activeEmployees, activeScopedRequests, vacationTypes).length;
                   const approvedOrRejectedCount = requests.filter(r => (r.status === "approved" || r.status === "rejected") && r.admin_notes).length;
                   const totalNotificationCount = dueReturnsCount + approvedOrRejectedCount;
                   return totalNotificationCount > 0 ? (
@@ -5915,18 +6543,18 @@ const VacationManagementSystem = () => {
                     </div>
                   )}
                   {!isDeptMgr && (
-                    <DashboardPlus employees={employees} requests={requests} vacationTypes={vacationTypes} departments={departments} getStatus={getEmployeeStatus}
+                    <DashboardPlus employees={scopedEmployees} requests={activeScopedRequests} vacationTypes={vacationTypes} departments={departments} getStatus={getEmployeeStatus}
                       onNewEmp={() => { setActiveTab("employees"); setShowAddEmp(true); }} onDirect={() => setShowDirectVacModal(true)}
-                      onExport={() => exportToExcel(employees, "قائمة_الموظفين")} onGo={(t: string) => setActiveTab(t)} />
+                      onExport={() => exportToExcel(scopedEmployees, "قائمة_الموظفين")} onGo={(t: string) => setActiveTab(t)} />
                   )}
                   {/* ===== لوحة المتابعة اليومية الاحترافية ===== */}
                                       <DailyFollowupPanel
-                    isOwner={isOwner} employees={employees} requests={requests} departments={departments} vacationTypes={vacationTypes}
-                    dueReturns={getDueReturnNotifications(employees, requests, vacationTypes)} onTab={setActiveTab} />
+                    isOwner={isOwner} employees={scopedEmployees} requests={activeScopedRequests} departments={departments} vacationTypes={vacationTypes}
+                    dueReturns={getDueReturnNotifications(activeEmployees, activeScopedRequests, vacationTypes)} onTab={setActiveTab} />
                   {/* ===== داشبورد مدير القسم المخصص ===== */}
                   {isDeptMgr && (() => {
                     const today = new Date().toISOString().split("T")[0];
-                    const deptEmps = employees.filter(e => myDeptIds.includes(String(e.department_id)));
+                    const deptEmps = scopedEmployees;
                     const onVacNow = deptEmps.filter(emp => emp.status === "إجازة");
                     const atWork = deptEmps.filter(emp => emp.status !== "إجازة").length;
                     const pendingDept = requests.filter(r => r.status === "pending" && deptEmps.some(e => e.id === r.employee_id));
@@ -6333,7 +6961,7 @@ const VacationManagementSystem = () => {
                     </div>
                     {/* موظفين رصيدهم منخفض */}
                     {(() => {
-                      const lowCount = employees.filter(e => e.balance < 5).length;
+                      const lowCount = activeEmployees.filter(e => e.balance < 5).length;
                       return (
                         <div className="owner-stat-card" style={{ background: lowCount > 0 ? "#fff7ed" : "white", borderRadius:"18px", padding:"20px", border:`1px solid ${lowCount > 0 ? "#fed7aa" : "#eef0f6"}`, boxShadow:"0 8px 22px rgba(30, 41, 59, 0.05)", transition:"transform 0.25s ease, box-shadow 0.25s ease" }} onMouseEnter={(e)=>{e.currentTarget.style.transform="translateY(-3px)"; e.currentTarget.style.boxShadow="0 14px 32px rgba(30, 41, 59, 0.1)";}} onMouseLeave={(e)=>{e.currentTarget.style.transform="translateY(0)"; e.currentTarget.style.boxShadow="0 8px 22px rgba(30, 41, 59, 0.05)";}}>
                           <div style={{ display:"flex", alignItems:"center", gap:"10px", marginBottom:"14px" }}>
@@ -6468,7 +7096,7 @@ const VacationManagementSystem = () => {
               )}
 
               {/* ===== EMPLOYEES ===== */}
-              {activeTab === "employees" && (
+              {activeTab === "employees" && !showArchive && (
                 <div className="space-y-5">
                   {/* شريط الأدوات */}
                   <div style={{ background:"white", borderRadius:"20px", padding:"16px 20px", border:"1px solid #e2e8f0", display:"flex", alignItems:"center", gap:"12px", flexWrap:"wrap", boxShadow:"0 1px 4px rgba(0, 0, 0, 0.05)" }}>
@@ -6527,6 +7155,9 @@ const VacationManagementSystem = () => {
                       </button>
                       <button onClick={() => exportToExcel(filteredEmployees, "قائمة_الموظفين")} style={{ display:"flex", alignItems:"center", gap:"6px", padding:"10px 16px", background:"#1e293b", color:"white", border:"none", borderRadius:"12px", fontSize:"13px", fontWeight:"700", cursor:"pointer" }}>
                         <Download size={15} /> تصدير
+                      </button>
+                      <button onClick={() => setShowArchive(true)} title="الموظفون المؤرشفون" style={{ display:"flex", alignItems:"center", gap:"6px", padding:"10px 16px", background: scopedArchivedEmployees.length > 0 ? "#d97706" : "#94a3b8", color:"white", border:"none", borderRadius:"12px", fontSize:"13px", fontWeight:"700", cursor:"pointer" }}>
+                        <Archive size={15} /> الأرشيف ({scopedArchivedEmployees.length})
                       </button>
                       <button onClick={() => { setShowBalanceLog(true); fetchBalanceLogs(); }} style={{ display:"flex", alignItems:"center", gap:"6px", padding:"10px 16px", background:"#059669", color:"white", border:"none", borderRadius:"12px", fontSize:"13px", fontWeight:"700", cursor:"pointer" }}>
                         💰 سجل حركات الرصيد
@@ -6639,6 +7270,7 @@ const VacationManagementSystem = () => {
                                     </button>
                                     <button onClick={() => setEditingEmp(emp)} style={{ padding:"6px", background:"#eff6ff", border:"none", borderRadius:"8px", cursor:"pointer", color:"#3b82f6", display:"flex", alignItems:"center" }} title="تعديل"><Edit3 size={14} /></button>
                                     <button onClick={() => { setResetPinEmp(emp); setResetPinValue(""); setShowResetPinModal(true); }} style={{ padding:"6px", background:"#fdf4ff", border:"none", borderRadius:"8px", cursor:"pointer", color:"#9333ea", display:"flex", alignItems:"center" }} title="إعادة تعيين الرقم السري"><KeyRound size={14} /></button>
+                                    <button onClick={() => handleArchiveEmployee(emp.id)} style={{ padding:"6px", background:"#fffbeb", border:"none", borderRadius:"8px", cursor:"pointer", color:"#d97706", display:"flex", alignItems:"center" }} title="أرشفة"><Archive size={14} /></button>
                                     <button onClick={() => handleDeleteEmployee(emp.id)} style={{ padding:"6px", background:"#fff1f2", border:"none", borderRadius:"8px", cursor:"pointer", color:"#ef4444", display:"flex", alignItems:"center" }} title="حذف"><Trash2 size={14} /></button>
                                   </div>
                                 </td>
@@ -6654,6 +7286,55 @@ const VacationManagementSystem = () => {
                         </div>
                       )}
                     </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ===== أرشيف الموظفين ===== */}
+              {activeTab === "employees" && showArchive && (
+                <div className="space-y-5">
+                  <div style={{ background:"white", borderRadius:"20px", padding:"16px 20px", border:"1px solid #e2e8f0", display:"flex", alignItems:"center", gap:"12px", flexWrap:"wrap", boxShadow:"0 1px 4px rgba(0, 0, 0, 0.05)" }}>
+                    <button onClick={() => setShowArchive(false)} style={{ display:"flex", alignItems:"center", gap:"6px", padding:"10px 16px", background:"#4f46e5", color:"white", border:"none", borderRadius:"12px", fontSize:"13px", fontWeight:"700", cursor:"pointer" }}>→ العودة للموظفين</button>
+                    <div style={{ fontWeight:"900", fontSize:"15px", color:"#92400e", display:"flex", alignItems:"center", gap:"8px" }}><Archive size={18} /> أرشيف الموظفين ({scopedArchivedEmployees.length})</div>
+                    <div style={{ fontSize:"12px", color:"#94a3b8", fontWeight:"600" }}>المؤرشف لا يظهر في الخطة ولا التنبيهات ولا العدادات، وكل سجلاته ورصيده محفوظة</div>
+                  </div>
+                  <div style={{ background:"white", borderRadius:"20px", border:"1px solid #e2e8f0", overflow:"auto", boxShadow:"0 1px 4px rgba(0, 0, 0, 0.05)" }}>
+                    <table style={{ width:"100%", borderCollapse:"collapse", fontSize:"13px" }}>
+                      <thead>
+                        <tr>
+                          <th style={{ border:"1px solid #94a3b8", padding:"12px 8px", backgroundColor:"#92400e", color:"white", fontWeight:"900", textAlign:"center" }}>الموظف</th>
+                          <th style={{ border:"1px solid #94a3b8", padding:"12px 8px", backgroundColor:"#92400e", color:"white", fontWeight:"900", textAlign:"center" }}>الكود</th>
+                          <th style={{ border:"1px solid #94a3b8", padding:"12px 8px", backgroundColor:"#92400e", color:"white", fontWeight:"900", textAlign:"center" }}>القسم</th>
+                          <th style={{ border:"1px solid #94a3b8", padding:"12px 8px", backgroundColor:"#92400e", color:"white", fontWeight:"900", textAlign:"center" }}>الرصيد المحفوظ</th>
+                          <th style={{ border:"1px solid #94a3b8", padding:"12px 8px", backgroundColor:"#92400e", color:"white", fontWeight:"900", textAlign:"center" }}>إجراءات</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {scopedArchivedEmployees.map((emp, idx) => {
+                          const dept = departments.find(d => d.id === emp.department_id);
+                          return (
+                            <tr key={emp.id} style={{ borderBottom:"1px solid #f1f5f9", background: idx % 2 === 0 ? "white" : "#fafafa" }}>
+                              <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center", fontWeight:"700" }}>{emp.name}</td>
+                              <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{emp.code}</td>
+                              <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{dept ? dept.name : "-"}</td>
+                              <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}><span style={{ fontWeight:"900", color:"#4f46e5", fontSize:"15px" }}>{emp.balance}</span> يوم</td>
+                              <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
+                                <div style={{ display:"flex", justifyContent:"center", gap:"6px" }}>
+                                  <button onClick={() => handleRestoreEmployee(emp.id)} style={{ display:"flex", alignItems:"center", gap:"5px", padding:"7px 12px", background:"#dcfce7", color:"#166534", border:"none", borderRadius:"8px", cursor:"pointer", fontSize:"12px", fontWeight:"800" }} title="استعادة"><ArchiveRestore size={14} /> استعادة</button>
+                                  <button onClick={() => handleDeleteEmployee(emp.id)} style={{ padding:"7px", background:"#fff1f2", border:"none", borderRadius:"8px", cursor:"pointer", color:"#ef4444", display:"flex", alignItems:"center" }} title="حذف نهائي"><Trash2 size={14} /></button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                    {scopedArchivedEmployees.length === 0 && (
+                      <div style={{ padding:"60px", textAlign:"center", color:"#94a3b8" }}>
+                        <Archive size={48} style={{ margin:"0 auto 16px", opacity:0.3 }} />
+                        <p style={{ fontWeight:"700", fontSize:"16px" }}>الأرشيف فارغ — لا يوجد موظفون مؤرشفون</p>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -6751,7 +7432,7 @@ const VacationManagementSystem = () => {
                                     </button>
                                   </td>
                                   <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
-                                    {vacType && <span style={{ padding:"3px 10px", borderRadius:"20px", fontSize:"11px", fontWeight:"700", background:(vacType as any).color+"22", color:(vacType as any).color }}>{(vacType as any).name}</span>}
+                                    {vacType && <span style={{ padding:"3px 10px", borderRadius:"20px", fontSize:"11px", fontWeight:"700", background:(vacType as any).color+"22", color:(vacType as any).color }}>{(vacType as any).name}</span>}<AttachChip reqId={req.id} empId={req.employee_id} empName={req.employee_name} typeId={req.vacation_type_id} />
                                   </td>
                                   <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{formatDate(req.start_date)}</td>
                                   <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{formatDate(end)}</td>
@@ -6844,7 +7525,7 @@ const VacationManagementSystem = () => {
                               </td>
                               {/* النوع */}
                               <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
-                                {vacType && <span style={{ padding:"3px 10px", borderRadius:"20px", fontSize:"11px", fontWeight:"700", background: (vacType as any).color+"22", color:(vacType as any).color }}>{(vacType as any).name}</span>}
+                                {vacType && <span style={{ padding:"3px 10px", borderRadius:"20px", fontSize:"11px", fontWeight:"700", background: (vacType as any).color+"22", color:(vacType as any).color }}>{(vacType as any).name}</span>}<AttachChip reqId={req.id} empId={req.employee_id} empName={req.employee_name} typeId={req.vacation_type_id} />
                               </td>
                               {/* القسم */}
                               <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{dept?.name||"-"}</td>
@@ -7006,7 +7687,7 @@ const VacationManagementSystem = () => {
                               📍 تحديد الموقع على الخريطة
                             </button>
                           )}
-                          <div style={{ marginTop:"10px", display:"flex", justifyContent:"space-between", fontSize:"12px", fontWeight:"800", color:"#4f46e5" }}><span>{employees.filter(emp => String(emp.branch_id) === String(branch.id)).length} موظف</span><span>{departments.filter(dept => String(dept.branch_id) === String(branch.id)).length} قسم</span></div>
+                          <div style={{ marginTop:"10px", display:"flex", justifyContent:"space-between", fontSize:"12px", fontWeight:"800", color:"#4f46e5" }}><span>{activeEmployees.filter(emp => String(emp.branch_id) === String(branch.id)).length} موظف</span><span>{departments.filter(dept => String(dept.branch_id) === String(branch.id)).length} قسم</span></div>
                         </div>
                       );
                     })}
@@ -7031,7 +7712,7 @@ const VacationManagementSystem = () => {
                   </div>
                   <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit, minmax(250px, 1fr))", gap:"16px" }}>
                     {departments.map(dept => {
-                      const deptEmps = employees.filter(e => e.department_id === dept.id);
+                      const deptEmps = activeEmployees.filter(e => e.department_id === dept.id);
                       return (
                         <div key={dept.id} className="bg-white p-6 rounded-[2rem] shadow-sm border">
                           <div className="flex justify-between items-start mb-4">
@@ -7104,6 +7785,17 @@ const VacationManagementSystem = () => {
                     </table>
                   </div>
                 </div>
+              )}
+
+              {activeTab === "leave_types" && isOwner && (
+                <LeaveTypesScreen vacationTypes={vacationTypes} requests={requests} employees={activeEmployees} departments={departments} reload={fetchData} />
+              )}
+              {activeTab === "integrity" && isOwner && (
+                <IntegrityScreen employees={employees} requests={requests} vacationTypes={vacationTypes} departments={departments}
+                  onGoEmployees={() => setActiveTab("employees")} onGoRequests={() => setActiveTab("requests")} />
+              )}
+              {activeTab === "trash" && isOwner && (
+                <TrashScreen vacationTypes={vacationTypes} reload={fetchData} />
               )}
 
               {/* ===== MANAGERS ===== */}
@@ -7645,6 +8337,7 @@ const VacationManagementSystem = () => {
                                       {vacType
                                         ? <span style={{ padding:"3px 10px", borderRadius:"20px", fontSize:"11px", fontWeight:"700", background:(vacType as any).color+"22", color:(vacType as any).color }}>{(vacType as any).name}</span>
                                         : <span style={{ color:"#94a3b8", fontSize:"11px" }}>غير محدد</span>}
+                                      {lastReq?.id && <AttachChip reqId={lastReq.id} empId={lastReq.employee_id} empName={emp?.name} typeId={lastReq.vacation_type_id} />}
                                     </td>
                                     <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                       {lastReq ? formatDate(lastReq.__effectiveStart || lastReq.effective_start_date || lastReq.start_date) : (row.emp.leave_start_date ? formatDate(row.emp.leave_start_date) : "-")}
@@ -7760,7 +8453,7 @@ const VacationManagementSystem = () => {
                           />
                         </div>
                         {showEmpDropdown && empSearchDirect && (() => {
-                          const filtered = (isDeptMgr ? employees.filter(e => myDeptIds.includes(String(e.department_id))) : employees)
+                          const filtered = scopedEmployees
                             .filter(e => e.name.includes(empSearchDirect) || e.code.includes(empSearchDirect))
                             .slice(0, 6);
                           return filtered.length > 0 ? (
@@ -7817,6 +8510,12 @@ const VacationManagementSystem = () => {
                             ℹ️ «راحة»: يخصم الرصيد فقط، ولا يغيّر حالة الموظف ولا يوقف عداد أيام العمل.
                           </div>
                         )}
+                        <TypeRuleHint type={vacationTypes.find(vt => String(vt.id) === String(directVacForm.vacation_type_id))} emp={employees.find(e => String(e.id) === String(directVacForm.employee_id))} reqs={requests} start={directVacForm.start_date} />
+                        <div style={{ marginTop:"8px" }}>
+                          <label style={{ fontSize:"12px", fontWeight:"700", color:"#64748b", display:"block", marginBottom:"4px" }}>📎 مستندات (اختياري: صورة أو PDF)</label>
+                          <input type="file" accept="image/*,application/pdf" multiple onChange={e => setDirectFiles(Array.from(e.target.files || []))} style={{ fontSize:"12px", width:"100%" }} />
+                          {directFiles.length > 0 && <div style={{ fontSize:"11px", color:"#16a34a", marginTop:"3px" }}>{directFiles.length} ملف جاهز للرفع بعد الحفظ</div>}
+                        </div>
                         {isMissionVacationType(vacationTypes.find(vt => String(vt.id) === String(directVacForm.vacation_type_id))) && (
                           <div style={{ marginTop:"6px", color:"#a16207", background:"#fef9c3", borderRadius:"10px", padding:"8px 10px", fontSize:"11px", fontWeight:"800" }}>
                             ℹ️ «مأمورية»: لا تخصم من الرصيد، ولا تغيّر حالة الموظف، ولا تؤثر على عداد أيام العمل — تظهر فقط في السجلات والإجازات الفعلية.
@@ -7961,7 +8660,7 @@ const VacationManagementSystem = () => {
 
               {/* ===== NOTIFICATIONS CENTER ===== */}
               {activeTab === "notifications_center" && isOwner && (() => {
-                const dueReturnNotifs = getDueReturnNotifications(employees, requests, vacationTypes);
+                const dueReturnNotifs = getDueReturnNotifications(activeEmployees, activeScopedRequests, vacationTypes);
                 const decisionNotifs = requests.filter(r => r.status === "approved" || r.status === "rejected");
                 const allNotifs = [...dueReturnNotifs, ...decisionNotifs];
                 const filtered = allNotifs
@@ -8249,7 +8948,7 @@ const VacationManagementSystem = () => {
                                   <span style={{ display:"block", fontSize:"10px", color:"#4f46e5", fontWeight:"700" }}>👁 عرض البيانات</span>
                                 </button>
                               </td>
-                              <td className="p-4" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{vacType && <span className="px-2 py-1 rounded-full text-xs font-bold" style={{ backgroundColor: vacType.color+'20', color: vacType.color }}>{vacType.name}</span>}{req.is_extension && <span className="mr-1 px-2 py-1 rounded-full text-xs font-bold" style={{ background: "#ede9fe", color: "#7c3aed" }}>🔗 امتداد</span>}</td>
+                              <td className="p-4" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{vacType && <span className="px-2 py-1 rounded-full text-xs font-bold" style={{ backgroundColor: vacType.color+'20', color: vacType.color }}>{vacType.name}</span>}<AttachChip reqId={req.id} empId={req.employee_id} empName={req.employee_name} typeId={req.vacation_type_id} />{req.is_extension && <span className="mr-1 px-2 py-1 rounded-full text-xs font-bold" style={{ background: "#ede9fe", color: "#7c3aed" }}>🔗 امتداد</span>}</td>
                               <td className="p-4 text-center" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{formatDate(req.start_date)}</td>
                               <td className="p-4 text-center font-bold" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{req.days}</td>
                               <td className="p-4 text-center text-indigo-600 font-bold" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>{formatDate(back)}</td>
@@ -8568,12 +9267,16 @@ const VacationManagementSystem = () => {
         )}
 
         {/* Approval Modal - مع بيانات الموظف الكاملة */}
+        {attachTarget && <AttachmentsModal target={attachTarget} meta={attachMeta} vacationTypes={vacationTypes}
+          canUpload={isOwner || isDeptMgr} canDelete={isOwner} uploader={currentUser?.name || ""}
+          onClose={() => setAttachTarget(null)} onChanged={fetchData} />}
         {showApprovalModal && currentRequest && (() => {
           const empInfo = employees.find(e => e.id === currentRequest.employee_id);
           const empStatus = empInfo ? getEmployeeStatus(empInfo) : "عمل";
           const workedDays = calculateCurrentPeriodDays(empInfo, requests);
           const totalApproved = requests.filter(r => r.employee_id === empInfo?.id && r.status === "approved").reduce((s,r) => s + Number(r.days), 0);
-          const balanceOk = Number(empInfo?.balance || 0) >= Number(currentRequest.days);
+          const approvalType = vacationTypes.find((t: any) => String(t.id) === String(currentRequest.vacation_type_id));
+          const balanceOk = typeNoDeduct(approvalType) || Number(empInfo?.balance || 0) >= Number(currentRequest.days);
           return (
           <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-md flex items-center justify-center p-4 z-[100]" onClick={() => setShowApprovalModal(false)}>
             <div style={{ background:"white", borderRadius:"24px", width:"100%", maxWidth:"480px", padding:"24px", boxShadow:"0 24px 60px rgba(0, 0, 0, 0.18)", maxHeight:"90vh", overflowY:"auto" }} dir="rtl" onClick={e => e.stopPropagation()}>
@@ -8635,6 +9338,13 @@ const VacationManagementSystem = () => {
                 </div>
               </div>
 
+              <div style={{ marginBottom:"12px" }}>
+                <div style={{ display:"flex", alignItems:"center", gap:"6px", fontSize:"12px", fontWeight:"800", color:"#475569" }}>
+                  النوع: <span style={{ color: approvalType?.color || "#475569" }}>{approvalType?.name || "-"}</span>
+                  <AttachChip reqId={currentRequest.id} empId={currentRequest.employee_id} empName={currentRequest.employee_name} typeId={currentRequest.vacation_type_id} />
+                </div>
+                <TypeRuleHint type={approvalType} emp={empInfo} reqs={requests} start={currentRequest.start_date} />
+              </div>
               <textarea style={{ width:"100%", padding:"12px", border:"1px solid #e2e8f0", borderRadius:"12px", outline:"none", resize:"none", boxSizing:"border-box", fontSize:"13px", marginBottom:"12px" }}
                 rows={3} placeholder="ملاحظات للموظف (اختياري)..." value={adminNotes} onChange={e => setAdminNotes(e.target.value)}/>
               {currentRequest.action === "approved" && <div style={{ background:"#f5f3ff", border:"1px solid #ddd6fe", borderRadius:"12px", padding:"12px", marginBottom:"12px" }}><div style={{ fontSize:"11px", color:"#6d28d9", fontWeight:"800", marginBottom:"6px" }}>التوقيع الإلكتروني لمدير شؤون العاملين</div><input value={approvalSignature} onChange={e => setApprovalSignature(e.target.value)} placeholder="اكتب الاسم كما سيظهر في سجل الاعتماد" style={{ width:"100%", boxSizing:"border-box", padding:"10px", border:"1px solid #c4b5fd", borderRadius:"10px", fontFamily:"inherit", fontWeight:"800" }}/><div style={{ color:"#7c3aed", fontSize:"10px", marginTop:"5px" }}>سيُحفظ الاسم مع رقم الطلب وتاريخ الاعتماد.</div></div>}
@@ -9281,6 +9991,9 @@ const VacationManagementSystem = () => {
     const empInitial = (currentUser?.name || "?").trim().charAt(0);
     return (
       <>
+      {attachTarget && <AttachmentsModal target={attachTarget} meta={attachMeta} vacationTypes={vacationTypes}
+        canUpload={true} canDelete={false} uploader={currentUser?.name || ""}
+        onClose={() => setAttachTarget(null)} onChanged={fetchData} />}
       <div style={{
         minHeight: "100vh",
         background: "#f4f6fb",
@@ -9504,6 +10217,12 @@ const VacationManagementSystem = () => {
                     ℹ️ «راحة»: يخصم الرصيد فقط، ولا يغيّر حالة الموظف ولا يوقف عداد أيام العمل.
                   </div>
                 )}
+                <TypeRuleHint type={vacationTypes.find(vt => String(vt.id) === String(newRequest.vacation_type_id))} emp={{ id: currentUser.id, name: currentUser.name }} reqs={requests} start={newRequest.start_date} />
+                <div style={{ marginTop:"8px" }}>
+                  <label style={{ fontSize: "12px", fontWeight: "700", color: "#667eea", display: "block", marginBottom: "4px" }}>📎 مستند (اختياري: صورة أو PDF، مثل التقرير الطبي)</label>
+                  <input type="file" accept="image/*,application/pdf" multiple onChange={e => setNewReqFiles(Array.from(e.target.files || []))} style={{ fontSize:"12px", width:"100%" }} />
+                  {newReqFiles.length > 0 && <div style={{ fontSize:"11px", color:"#16a34a", marginTop:"3px" }}>{newReqFiles.length} ملف هيترفع مع الطلب</div>}
+                </div>
                 {isMissionVacationType(vacationTypes.find(vt => String(vt.id) === String(newRequest.vacation_type_id))) && (
                   <div style={{ marginTop:"6px", color:"#a16207", background:"#fef9c3", borderRadius:"10px", padding:"8px 10px", fontSize:"11px", fontWeight:"800" }}>
                     ℹ️ «مأمورية»: لا تخصم من الرصيد، ولا تغيّر حالة الموظف، ولا تؤثر على عداد أيام العمل.
@@ -9656,6 +10375,7 @@ const VacationManagementSystem = () => {
                         </p>
                       )}
                       {vacType && <span className="inline-block mt-2 px-2 py-1 rounded-full text-xs font-bold" style={{ backgroundColor: vacType.color+'20', color: vacType.color }}>{vacType.name}</span>}
+                      <AttachChip reqId={req.id} empId={req.employee_id} empName={req.employee_name} typeId={req.vacation_type_id} />
                       {req.is_extension && (
                         <span className="inline-block mt-2 mr-1 px-2 py-1 rounded-full text-xs font-bold" style={{ background: "#ede9fe", color: "#7c3aed" }}>
                           🔗 امتداد
@@ -9682,6 +10402,12 @@ const VacationManagementSystem = () => {
                       </button>
                     ) : null;
                   })()}
+                  {req.status === "pending" && (
+                    <button onClick={() => handleWithdrawRequest(req)}
+                      style={{ marginTop:"8px", width:"100%", padding:"9px", background:"#fff1f2", border:"1px solid #fecdd3", borderRadius:"10px", color:"#dc2626", cursor:"pointer", fontWeight:"700", fontSize:"12px" }}>
+                      ↩️ سحب الطلب
+                    </button>
+                  )}
                 </div>
               );
             })}
@@ -10287,4 +11013,5 @@ const AdminsTab = ({ supabase, logAction, currentUser }: {
     </div>
   );
 };
+
 
