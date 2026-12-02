@@ -383,6 +383,33 @@ const calculateWorkDaysBetween = (fromDate: string, toDate: string, holidays: st
   return Math.floor(diffTime / (1000 * 60 * 60 * 24));
 };
 
+// أيام العمل قبل إجازة مسجلة: من آخر عودة قبل بدايتها حتى يوم بدايتها (كل الأيام بدون استثناء).
+// يعتمد على سجل إجازات الموظف نفسه — العودة الفعلية أو المتوقعة لآخر إجازة سابقة — لأن تاريخ
+// العودة في بيانات الموظف يتغيّر إلى تاريخ العودة المتوقع فور تسجيل الإجازة الجديدة.
+// لو لا توجد إجازة سابقة مسجلة، يستخدم تاريخ العودة المحفوظ في بيانات الموظف لو كان قبل بداية الإجازة.
+const getWorkDaysBeforeLeave = (employee: any, leaveStart: string, allRequests: any[] = [], vacationTypes: any[] = [], excludeId: any = null) => {
+  if (!employee || !leaveStart) return 0;
+  const startKey = String(leaveStart).slice(0, 10);
+  if (!startKey) return 0;
+  let anchor = "";
+  (allRequests || []).forEach(r => {
+    if (String(r.employee_id) !== String(employee.id)) return;
+    if (excludeId !== null && excludeId !== undefined && String(r.id) === String(excludeId)) return;
+    if (r.status !== "approved") return;
+    if (isRestVacationRequest(r, vacationTypes) || isMissionVacationRequest(r, vacationTypes)) return;
+    const rStart = String(r.effective_start_date || r.start_date || "").slice(0, 10);
+    if (!rStart || rStart >= startKey) return;
+    const rBack = String(r.actual_return_date || getCalculatedDates(rStart, Number(r.days || 0)).back || "").slice(0, 10);
+    if (rBack && rBack <= startKey && rBack > anchor) anchor = rBack;
+  });
+  if (!anchor) {
+    const rd = String(employee.return_date || "").slice(0, 10);
+    if (rd && rd < startKey) anchor = rd;
+  }
+  if (!anchor) return 0;
+  return calculateWorkDaysBetween(anchor, startKey);
+};
+
 // ==================== PRINT HELPER (IFRAME — بدون نافذة منبثقة) ====================
 // يحل مشكلة الشاشة السوداء/الرعشة عند الطباعة من الموبايل/التابلت (خصوصاً كتطبيق PWA مثبّت):
 // فتح نافذة جديدة (window.open) واستدعاء print() عليها مباشرة غير مستقر على متصفحات
@@ -4881,9 +4908,8 @@ const VacationManagementSystem = () => {
         else if (reqSortField === "workdays") {
           const ea = employees.find(e => e.id === a.employee_id);
           const eb = employees.find(e => e.id === b.employee_id);
-          const hd = publicHolidays.map((h: any) => h.date);
-          va = Number(calculateWorkDaysBetween(ea?.return_date || "", a.start_date, hd));
-          vb = Number(calculateWorkDaysBetween(eb?.return_date || "", b.start_date, hd));
+          va = getWorkDaysBeforeLeave(ea, a.effective_start_date || a.start_date, scopedRequests, vacationTypes, a.id);
+          vb = getWorkDaysBeforeLeave(eb, b.effective_start_date || b.start_date, scopedRequests, vacationTypes, b.id);
         }
         if (typeof va === "number") return reqSortDir === "desc" ? vb - va : va - vb;
         return reqSortDir === "desc" ? vb.localeCompare(va, "ar") : va.localeCompare(vb, "ar");
@@ -4899,16 +4925,15 @@ const VacationManagementSystem = () => {
         else if (histSortField === "workdays") {
           const ea = employees.find(e => e.id === a.employee_id);
           const eb = employees.find(e => e.id === b.employee_id);
-          const hd = publicHolidays.map((h: any) => h.date);
-          va = Number(calculateWorkDaysBetween(ea?.return_date || "", a.start_date, hd));
-          vb = Number(calculateWorkDaysBetween(eb?.return_date || "", b.start_date, hd));
+          va = getWorkDaysBeforeLeave(ea, a.effective_start_date || a.start_date, scopedRequests, vacationTypes, a.id);
+          vb = getWorkDaysBeforeLeave(eb, b.effective_start_date || b.start_date, scopedRequests, vacationTypes, b.id);
         }
         if (typeof va === "number") return histSortDir === "desc" ? vb - va : va - vb;
         return histSortDir === "desc" ? vb.localeCompare(va, "ar") : va.localeCompare(vb, "ar");
       }
       return 0;
     });
-  }, [scopedRequests, vacSearch, reqSearch, vacationTypeFilter, statusFilter, requestDepartmentFilters, reqDateFrom, reqDateTo, employees, reqSortField, reqSortDir, histSortField, histSortDir, publicHolidays]);
+  }, [scopedRequests, vacSearch, reqSearch, vacationTypeFilter, statusFilter, requestDepartmentFilters, reqDateFrom, reqDateTo, employees, reqSortField, reqSortDir, histSortField, histSortDir, publicHolidays, vacationTypes]);
 
   const toggleRequestSelection = (id: string) => {
     setSelectedRequestIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
@@ -6736,8 +6761,7 @@ const VacationManagementSystem = () => {
                                   </td>
                                   <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                     {(() => {
-                                      const holidayDates = publicHolidays.map(h => h.date);
-                                      const days = calculateWorkDaysBetween(emp?.return_date || "", req.start_date, holidayDates);
+                                      const days = getWorkDaysBeforeLeave(emp, req.effective_start_date || req.start_date, scopedRequests, vacationTypes, req.id);
                                       return days > 0 ? days : "-";
                                     })()}
                                   </td>
@@ -6836,8 +6860,7 @@ const VacationManagementSystem = () => {
                               {/* أيام العمل من العودة للنزول */}
                               <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                 {(() => {
-                                  const holidayDates = publicHolidays.map(h => h.date);
-                                  const days = calculateWorkDaysBetween(emp?.return_date || "", req.start_date, holidayDates);
+                                  const days = getWorkDaysBeforeLeave(emp, req.effective_start_date || req.start_date, scopedRequests, vacationTypes, req.id);
                                   return days > 0 ? days : "-";
                                 })()}
                               </td>
@@ -7225,6 +7248,7 @@ const VacationManagementSystem = () => {
                       "نوع الإجازة": (row.vacType as any)?.name || "غير محدد",
                       "تاريخ البداية": row.lastReq?.start_date || "",
                       "عدد الأيام": row.lastReq?.days || "",
+                      "أيام العمل قبل الإجازة": (row.isRestDay || row.isMissionDay) ? "" : (getWorkDaysBeforeLeave(row.emp, row.lastReq?.__effectiveStart || row.emp.leave_start_date || "", requests, vacationTypes, row.lastReq?.id ?? null) || ""),
                       "تاريخ العودة المتوقع": row.back || "",
                       "الرصيد المتبقي": row.emp.balance,
                       "المصدر": row.source,
@@ -7232,7 +7256,7 @@ const VacationManagementSystem = () => {
                     };
                   });
                   const ws = XLSX.utils.json_to_sheet(data);
-                  ws["!cols"] = [{ wch:22 },{ wch:12 },{ wch:18 },{ wch:16 },{ wch:14 },{ wch:10 },{ wch:16 },{ wch:12 },{ wch:10 },{ wch:24 }];
+                  ws["!cols"] = [{ wch:22 },{ wch:12 },{ wch:18 },{ wch:16 },{ wch:14 },{ wch:10 },{ wch:16 },{ wch:16 },{ wch:12 },{ wch:10 },{ wch:24 }];
                   const wb = XLSX.utils.book_new();
                   XLSX.utils.book_append_sheet(wb, ws, "الإجازات الفعلية");
                   XLSX.writeFile(wb, `الإجازات-الفعلية-${new Date().toISOString().split("T")[0]}.xlsx`);
@@ -7588,6 +7612,7 @@ const VacationManagementSystem = () => {
                               <SortTh label="تاريخ البداية" field="start" align="center" sortField={activeVacSortField} sortDir={activeVacSortDir} sortDropdown={activeVacSortDropdown} onSort={(f,d)=>{setActiveVacSortField(f);setActiveVacSortDir(d);setActiveVacSortDropdown("");}} onClear={()=>{setActiveVacSortField("");setActiveVacSortDropdown("");}} onToggle={f=>setActiveVacSortDropdown(d=>d===f?"":f)} />
                               <SortTh label="المدة"         field="days"  align="center" sortField={activeVacSortField} sortDir={activeVacSortDir} sortDropdown={activeVacSortDropdown} onSort={(f,d)=>{setActiveVacSortField(f);setActiveVacSortDir(d);setActiveVacSortDropdown("");}} onClear={()=>{setActiveVacSortField("");setActiveVacSortDropdown("");}} onToggle={f=>setActiveVacSortDropdown(d=>d===f?"":f)} />
                               <th style={{ border:"1px solid #94a3b8", padding:"12px 8px", backgroundColor:"#4f46e5", color:"white", fontWeight:"900", textAlign:"center" }}>أيام مضت</th>
+                              <th style={{ border:"1px solid #94a3b8", padding:"12px 8px", backgroundColor:"#4f46e5", color:"white", fontWeight:"900", textAlign:"center" }}>أيام العمل قبلها</th>
                               <SortTh label="نهاية الإجازة" field="back" align="center" sortField={activeVacSortField} sortDir={activeVacSortDir} sortDropdown={activeVacSortDropdown} onSort={(f,d)=>{setActiveVacSortField(f);setActiveVacSortDir(d);setActiveVacSortDropdown("");}} onClear={()=>{setActiveVacSortField("");setActiveVacSortDropdown("");}} onToggle={f=>setActiveVacSortDropdown(d=>d===f?"":f)} />
                               <th style={{ border:"1px solid #94a3b8", padding:"12px 8px", backgroundColor:"#4f46e5", color:"white", fontWeight:"900", textAlign:"center" }}>الرصيد</th>
                               <th style={{ border:"1px solid #94a3b8", padding:"12px 8px", backgroundColor:"#4f46e5", color:"white", fontWeight:"900", textAlign:"center" }}>المصدر</th>
@@ -7636,6 +7661,15 @@ const VacationManagementSystem = () => {
                                     <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                       <span style={{ fontWeight:"900", color:"#d97706" }}>{daysElapsed || "-"}</span>
                                       <div style={{ fontSize:"10px", color:"#94a3b8" }}>يوم</div>
+                                    </td>
+                                    <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
+                                      {(() => {
+                                        if (row.isRestDay || row.isMissionDay) return <span style={{ color:"#94a3b8" }}>-</span>;
+                                        const leaveStart = row.lastReq?.__effectiveStart || row.emp.leave_start_date || "";
+                                        const wd = getWorkDaysBeforeLeave(row.emp, leaveStart, requests, vacationTypes, row.lastReq?.id ?? null);
+                                        if (wd <= 0) return <span style={{ color:"#94a3b8" }}>-</span>;
+                                        return (<><span style={{ fontWeight:"900", color: wd > 25 ? "#dc2626" : "#0f766e" }}>{wd}</span><div style={{ fontSize:"10px", color:"#94a3b8" }}>يوم عمل</div></>);
+                                      })()}
                                     </td>
                                     <td style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                       {end ? (
@@ -7754,11 +7788,18 @@ const VacationManagementSystem = () => {
                         })()}
                         {directVacForm.employee_id && (() => {
                           const emp = employees.find(e => e.id === directVacForm.employee_id);
-                          return emp ? (
+                          if (!emp) return null;
+                          const workedDays = calculateCurrentPeriodDays(emp, requests, vacationTypes);
+                          const lastReturn = emp.return_date ? formatDate(emp.return_date) : "غير مسجلة";
+                          return (
                             <div style={{ marginTop:"6px", background:"#eef2ff", borderRadius:"8px", padding:"8px 12px", fontSize:"12px", color:"#4f46e5", fontWeight:"700" }}>
                               ✅ {emp.name} | رصيد: {emp.balance} يوم
+                              <div style={{ marginTop:"4px", color: workedDays > 25 ? "#b91c1c" : "#0f766e" }}>
+                                🛠️ أيام العمل منذ آخر عودة: <b>{workedDays} يوم</b> (آخر عودة: {lastReturn})
+                                {workedDays > 25 && " — تجاوز 25 يوم عمل!"}
+                              </div>
                             </div>
-                          ) : null;
+                          );
                         })()}
                       </div>
                       <div>
@@ -8094,8 +8135,7 @@ const VacationManagementSystem = () => {
                           const vt = vacationTypes.find((v: any) => v.id === r.vacation_type_id);
                           const { back } = getCalculatedDates(r.start_date, r.days);
                           const statusMap: any = { pending:"معلق", dept_approved:"موافقة مبدئية", approved:"مقبول", rejected:"مرفوض" };
-                          const holidayDates = publicHolidays.map(h => h.date);
-                          const workDays = calculateWorkDaysBetween(emp?.return_date || "", r.start_date, holidayDates);
+                          const workDays = getWorkDaysBeforeLeave(emp, r.effective_start_date || r.start_date, requests, vacationTypes, r.id);
                           return {
                             "اسم الموظف": r.employee_name,
                             "الكود الوظيفي": emp?.code || "",
@@ -8105,7 +8145,7 @@ const VacationManagementSystem = () => {
                             "تاريخ البداية": r.start_date,
                             "عدد الأيام": r.days,
                             "تاريخ العودة المتوقع": back,
-                            "أيام العمل من العودة": workDays > 0 ? workDays : 0,
+                            "أيام العمل قبل الإجازة": workDays > 0 ? workDays : 0,
                             "تاريخ العودة الفعلي": r.actual_return_date || "",
                             "الحالة": statusMap[r.status] || r.status,
                             "تمت الموافقة بواسطة": r.owner_approved_by || "",
@@ -8216,8 +8256,7 @@ const VacationManagementSystem = () => {
                               <td className="p-4 text-center" style={{ border:"1px solid #94a3b8", padding:"10px 8px", color:"#1e293b", textAlign:"center" }}>
                                 {(() => {
                                   const emp = employees.find(e => e.id === req.employee_id);
-                                  const holidayDates = publicHolidays.map(h => h.date);
-                                  const days = calculateWorkDaysBetween(emp?.return_date || "", req.start_date, holidayDates);
+                                  const days = getWorkDaysBeforeLeave(emp, req.effective_start_date || req.start_date, scopedRequests, vacationTypes, req.id);
                                   return days > 0 ? <span className="font-bold text-amber-600">{days}</span> : <span style={{ color:"#94a3b8" }}>-</span>;
                                 })()}
                               </td>
@@ -8365,6 +8404,16 @@ const VacationManagementSystem = () => {
               <div style={{ background:"#f8fafc", borderRadius:"14px", padding:"12px 16px", marginBottom:"18px", fontSize:"13px" }}>
                 <span style={{ fontWeight:"700", color:"#1e293b" }}>{statusChangeEmp.name}</span>
                 <span style={{ color:"#64748b", marginRight:"8px" }}>• الرصيد الحالي: <b style={{ color:"#4f46e5" }}>{statusChangeEmp.balance} يوم</b></span>
+                {statusChangeForm.status === "إجازة" && (() => {
+                  const workedDays = calculateCurrentPeriodDays(statusChangeEmp, requests, vacationTypes);
+                  return (
+                    <div style={{ marginTop:"6px", fontWeight:"700", color: workedDays > 25 ? "#b91c1c" : "#0f766e" }}>
+                      🛠️ أيام العمل منذ آخر عودة: <b>{workedDays} يوم</b>
+                      {statusChangeEmp.return_date ? ` (آخر عودة: ${formatDate(statusChangeEmp.return_date)})` : " (لا يوجد تاريخ عودة مسجل)"}
+                      {workedDays > 25 && " — تجاوز 25 يوم عمل!"}
+                    </div>
+                  );
+                })()}
               </div>
               {statusChangeForm.status === "إجازة" ? (
                 <div style={{ display:"flex", flexDirection:"column", gap:"14px" }}>
@@ -8765,7 +8814,9 @@ const VacationManagementSystem = () => {
         {showEmpInfoModal && empInfoTarget && (() => {
           const e = empInfoTarget;
           const eStatus = getEmployeeStatus(e);
-          const workedDays = calculateCurrentPeriodDays(e, requests, vacationTypes);
+          const workedDays = e.status === "إجازة"
+            ? getWorkDaysBeforeLeave(e, e.leave_start_date || "", requests, vacationTypes)
+            : calculateCurrentPeriodDays(e, requests, vacationTypes);
           const leaveDays = calculateCurrentLeaveDays(e, requests, vacationTypes);
           const dept = departments.find(d => d.id === e.department_id);
           const totalApproved = requests.filter(r => r.employee_id === e.id && r.status === "approved").reduce((s,r)=>s+Number(r.days),0);
@@ -8807,7 +8858,7 @@ const VacationManagementSystem = () => {
                 </div>
                 <div style={{ background:"#fffbeb", borderRadius:"14px", padding:"12px", textAlign:"center", border:"1px solid #fde68a" }}>
                   <div style={{ fontSize:"26px", fontWeight:"900", color:"#d97706" }}>{workedDays}</div>
-                  <div style={{ fontSize:"10px", color:"#64748b", marginTop:"2px", fontWeight:"600" }}>أيام العمل</div>
+                  <div style={{ fontSize:"10px", color:"#64748b", marginTop:"2px", fontWeight:"600" }}>{e.status === "إجازة" ? "أيام العمل قبل الإجازة" : "أيام العمل"}</div>
                 </div>
                 <div style={{ background:"#fff7ed", borderRadius:"14px", padding:"12px", textAlign:"center", border:"1px solid #fed7aa" }}>
                   <div style={{ fontSize:"26px", fontWeight:"900", color:"#ea580c" }}>{leaveDays}</div>
@@ -10236,3 +10287,4 @@ const AdminsTab = ({ supabase, logAction, currentUser }: {
     </div>
   );
 };
+
