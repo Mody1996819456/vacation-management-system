@@ -210,6 +210,189 @@ const normalizeDateKey = (value: any): string => {
   return Number.isNaN(parsed.getTime()) ? "" : getLocalISODate(parsed);
 };
 
+
+// ==================== سجل التعديلات بشكل مقروء ====================
+// تحويل سجلات audit_log الخام إلى عربي واضح: مين عمل إيه، من كام لكام، وإمتى.
+
+const AUDIT_TABLE_LABELS: Record<string, string> = {
+  employees: "الموظفين",
+  vacation_requests: "طلبات الإجازات",
+  departments: "الأقسام",
+  public_holidays: "العطلات الرسمية",
+  branches: "الفروع",
+  attendance_records: "سجلات الحضور",
+  department_managers: "مديري الأقسام",
+  notification_integrations: "إعدادات الإشعارات",
+  notification_preferences: "إعدادات الإشعارات",
+  seasonal_login_events: "إعدادات الظهور",
+  users: "المستخدمين",
+};
+const auditTableLabel = (table: string) => AUDIT_TABLE_LABELS[table] || table || "";
+
+const AUDIT_ACTION_LABELS: Record<string, string> = {
+  login: "🔑 تسجيل دخول",
+  create: "➕ إضافة",
+  update: "✏️ تعديل",
+  delete: "🗑️ حذف",
+  archive: "📦 أرشفة",
+  restore: "♻️ استرجاع",
+  approved: "✅ موافقة على طلب",
+  rejected: "❌ رفض طلب",
+  withdraw: "↩️ سحب الطلب",
+  edit_return: "✏️ تعديل بيانات العودة",
+  return_from_vacation: "🏠 عودة من إجازة",
+  late_return_deduction: "⏰ خصم تأخير العودة",
+  classify_lateness_and_return: "⏰ تسجيل تأخير وعودة",
+  leave_plan_create: "🗓️ إنشاء خطة إجازات",
+  leave_plan_edit: "🗓️ تعديل خطة إجازات",
+  leave_plan_delete: "🗓️ حذف خطة إجازات",
+  monthly_balance_update: "💰 تحديث رصيد شهري",
+  password_change: "🔑 تغيير كلمة المرور",
+  reset_pin: "🔑 إعادة تعيين الرقم السري",
+  bulk_import: "📥 استيراد ملف موظفين",
+  manager_edit: "✏️ تعديل إداري",
+  manual_status: "🔄 تغيير الحالة يدوياً",
+  direct_vacation: "📝 تسجيل إجازة مباشرة",
+  calendar_move: "📅 تحريك في التقويم",
+  attendance_update: "🕒 تسجيل حضور",
+  update_location: "📍 تحديث موقع الفرع",
+  delete_approved_vacation: "🗑️ حذف إجازة معتمدة",
+};
+const auditActionLabel = (action: string, table: string) => {
+  const base = AUDIT_ACTION_LABELS[action] || action || "";
+  if ((action === "create" || action === "update" || action === "delete") && AUDIT_TABLE_LABELS[table]) {
+    return base + " - " + AUDIT_TABLE_LABELS[table];
+  }
+  return base;
+};
+
+const AUDIT_FIELD_LABELS: Record<string, string> = {
+  status: "الحالة",
+  start_date: "تاريخ البداية",
+  effective_start_date: "تاريخ البداية الفعلي",
+  end_date: "تاريخ النهاية",
+  return_date: "تاريخ العودة",
+  actual_return_date: "تاريخ العودة الفعلي",
+  days: "عدد الأيام",
+  newDays: "عدد الأيام الجديد",
+  newStart: "تاريخ البداية الجديد",
+  balance: "الرصيد",
+  new_balance: "الرصيد الجديد",
+  balance_before: "الرصيد قبل",
+  balance_after: "الرصيد بعد",
+  lateness_days: "أيام التأخير",
+  deduction_days: "أيام الخصم",
+  restored_days: "أيام مسترجعة",
+  deducted_days: "أيام مُخصومة",
+  reason: "السبب",
+  name: "الاسم",
+  code: "الكود",
+  position: "الوظيفة",
+  department: "القسم",
+  email: "البريد الإلكتروني",
+  phone: "الهاتف",
+  type: "النوع",
+  employee: "الموظف",
+  employee_name: "الموظف",
+  approved_by: "وافق عليه",
+  rejected_by: "رفضه",
+  count: "العدد",
+  added: "أُضيف",
+  updated: "حُدّث",
+  admin_reset: "إعادة تعيين إدارية",
+  rest_day: "يوم راحة",
+  mission_day: "يوم مأمورية",
+  closed_at: "أُغلق بتاريخ",
+  latitude: "خط العرض",
+  longitude: "خط الطول",
+  is_recurring: "متكررة سنوياً",
+  is_extension: "تمديد لطلب سابق",
+  date: "التاريخ",
+  admin_notes: "ملاحظات الإدارة",
+  notes: "ملاحظات",
+  departure_time: "موعد النزول",
+  vacation_type: "نوع الإجازة",
+  branch: "الفرع",
+  manager: "المدير",
+  remaining_balance: "الرصيد المتبقي",
+  annual_balance: "الرصيد السنوي",
+  hire_date: "تاريخ التعيين",
+};
+
+// مفاتيح داخلية لا تعني شيئاً للمستخدم (معرفات تقنية وأسرار)
+const AUDIT_HIDDEN_KEYS = new Set([
+  "id", "request_id", "employee_id", "user_id", "original_request_id", "new_request_id",
+  "edited_by", "created_at", "updated_at", "pin", "password", "password_hash", "token",
+  "manager_id", "dept_id", "role",
+]);
+
+const AUDIT_STATUS_LABELS: Record<string, string> = {
+  approved: "موافق عليه",
+  rejected: "مرفوض",
+  pending: "قيد الانتظار",
+};
+
+const formatAuditValue = (key: string, value: any): string => {
+  if (value === null || value === undefined || value === "") return "فارغ";
+  if (typeof value === "boolean") return value ? "نعم" : "لا";
+  if (key === "status" && AUDIT_STATUS_LABELS[String(value)]) return AUDIT_STATUS_LABELS[String(value)];
+  if (typeof value === "object") return JSON.stringify(value);
+  const text = String(value);
+  if (/^\d{4}-\d{2}-\d{2}(T.*)?$/.test(text)) {
+    const key10 = normalizeDateKey(text);
+    return key10 ? formatDate(key10) : text;
+  }
+  return text;
+};
+
+const buildAuditChanges = (log: any): { label: string; from: string | null; to: string | null }[] => {
+  const oldData = log.old_data && typeof log.old_data === "object" ? log.old_data : null;
+  const newData = log.new_data && typeof log.new_data === "object" ? log.new_data : null;
+  const keys: string[] = [];
+  [oldData, newData].forEach(d => {
+    if (d) Object.keys(d).forEach(k => { if (!AUDIT_HIDDEN_KEYS.has(k) && !keys.includes(k)) keys.push(k); });
+  });
+  const changes: { label: string; from: string | null; to: string | null }[] = [];
+  keys.forEach(k => {
+    const oldV = oldData ? oldData[k] : undefined;
+    const newV = newData ? newData[k] : undefined;
+    const same = JSON.stringify(oldV ?? null) === JSON.stringify(newV ?? null);
+    if (oldData && newData) {
+      // new_data هو "الرقعة" بعد التعديل: مفتاح مش موجود فيها يعني إنه ما اتلمسش، مش إنه اتمسح
+      if (!(k in newData)) return;
+      if (!same) changes.push({ label: AUDIT_FIELD_LABELS[k] || k, from: formatAuditValue(k, oldV), to: formatAuditValue(k, newV) });
+    } else if (newData) {
+      changes.push({ label: AUDIT_FIELD_LABELS[k] || k, from: null, to: formatAuditValue(k, newV) });
+    } else if (oldData) {
+      changes.push({ label: AUDIT_FIELD_LABELS[k] || k, from: formatAuditValue(k, oldV), to: null });
+    }
+  });
+  return changes;
+};
+
+const auditRecordName = (log: any): string => {
+  const d = log.new_data || log.old_data || {};
+  return d.employee || d.employee_name || d.name || "";
+};
+
+const renderAuditChanges = (log: any) => {
+  if (log.new_data?.description) return null;
+  const changes = buildAuditChanges(log);
+  if (changes.length === 0) return null;
+  return (
+    <div style={{ marginTop: "10px", display: "flex", flexDirection: "column", gap: "6px" }}>
+      {changes.map((c, i) => (
+        <div key={i} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px", background: "#fff", border: "1px solid #e2e8f0", borderRadius: "10px", padding: "7px 12px", fontSize: "13px" }}>
+          <span style={{ fontWeight: 800, color: "#334155" }}>{c.label}:</span>
+          {c.from !== null && <span style={{ color: "#9f1239", background: "#fff1f2", borderRadius: "6px", padding: "1px 8px", fontWeight: 700 }}>{c.from}</span>}
+          {c.from !== null && c.to !== null && <span style={{ color: "#94a3b8", fontWeight: 900 }}>←</span>}
+          {c.to !== null && <span style={{ color: "#047857", background: "#ecfdf5", borderRadius: "6px", padding: "1px 8px", fontWeight: 700 }}>{c.to}</span>}
+        </div>
+      ))}
+    </div>
+  );
+};
+
 const normalizeSearchText = (value: any): string => {
   const arabicDigits = "٠١٢٣٤٥٦٧٨٩";
   return String(value ?? "")
@@ -9865,19 +10048,19 @@ const VacationManagementSystem = () => {
                 <h3 className="text-2xl font-black">📋 سجل التعديلات</h3>
                 <button onClick={() => setShowAuditLog(false)}><X size={28} /></button>
               </div>
-              <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))", gap:"8px", background:"#f8fafc", border:"1px solid #e2e8f0", borderRadius:"16px", padding:"12px", marginBottom:"14px" }}><select value={auditActionFilter} onChange={e => setAuditActionFilter(e.target.value)} style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"10px", fontFamily:"inherit" }}><option value="all">كل العمليات</option>{Array.from(new Set(auditLog.map((l:any) => l.action).filter(Boolean))).map((action:any) => <option key={action} value={action}>{action}</option>)}</select><input value={auditUserFilter} onChange={e => setAuditUserFilter(e.target.value)} placeholder="بحث بالمستخدم" style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"10px", fontFamily:"inherit" }}/><input type="date" value={auditDateFrom} onChange={e => setAuditDateFrom(e.target.value)} style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"10px" }}/><input type="date" value={auditDateTo} onChange={e => setAuditDateTo(e.target.value)} style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"10px" }}/></div>
+              <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))", gap:"8px", background:"#f8fafc", border:"1px solid #e2e8f0", borderRadius:"16px", padding:"12px", marginBottom:"14px" }}><select value={auditActionFilter} onChange={e => setAuditActionFilter(e.target.value)} style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"10px", fontFamily:"inherit" }}><option value="all">كل العمليات</option>{Array.from(new Set(auditLog.map((l:any) => l.action).filter(Boolean))).map((action:any) => <option key={action} value={action}>{auditActionLabel(action, "")}</option>)}</select><input value={auditUserFilter} onChange={e => setAuditUserFilter(e.target.value)} placeholder="بحث بالمستخدم" style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"10px", fontFamily:"inherit" }}/><input type="date" value={auditDateFrom} onChange={e => setAuditDateFrom(e.target.value)} style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"10px" }}/><input type="date" value={auditDateTo} onChange={e => setAuditDateTo(e.target.value)} style={{ padding:"9px", border:"1px solid #e2e8f0", borderRadius:"10px" }}/></div>
               <div className="space-y-3">
                 {auditLog.filter((log:any) => { const dateKey = normalizeDateKey((log.created_at || "").split("T")[0]); return (auditActionFilter === "all" || log.action === auditActionFilter) && (!auditUserFilter || String(log.user_name || "").includes(auditUserFilter)) && (!auditDateFrom || dateKey >= auditDateFrom) && (!auditDateTo || dateKey <= auditDateTo); }).map((log, idx) => (
                   <div key={idx} className="p-4 bg-slate-50 rounded-xl border border-slate-100">
                     <div className="flex justify-between items-start mb-2">
                       <div>
                         <span className="font-bold text-slate-800">{log.user_name}</span>
-                        <span className="text-sm text-slate-500 mr-2">{log.action === "monthly_balance_update" ? "💰 تحديث رصيد شهري" : log.action === "password_change" ? "🔑 تغيير كلمة المرور" : log.action}</span>
+                        <span className="text-sm text-slate-500 mr-2">{auditActionLabel(log.action, log.table_name)}</span>
                       </div>
                       <span className="text-xs text-slate-400">{formatDateTime(log.created_at)}</span>
                     </div>
-                    {log.new_data?.description ? <p className="text-sm text-emerald-700 font-bold bg-emerald-50 rounded-lg px-3 py-2">✅ {log.new_data.description}</p> : <p className="text-sm text-slate-600"><span className="font-bold">{log.table_name}</span>{log.record_id && <span> - {log.record_id}</span>}</p>}
-                    {(log.old_data || log.new_data) && <details style={{ marginTop:"10px", fontSize:"11px" }}><summary style={{ cursor:"pointer", color:"#4f46e5", fontWeight:"800" }}>عرض التفاصيل القديمة والجديدة</summary><div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:"8px", marginTop:"8px" }}><pre style={{ margin:0, background:"#fff1f2", color:"#9f1239", padding:"8px", borderRadius:"8px", whiteSpace:"pre-wrap", overflowWrap:"anywhere" }}>{JSON.stringify(log.old_data || {}, null, 2)}</pre><pre style={{ margin:0, background:"#ecfdf5", color:"#047857", padding:"8px", borderRadius:"8px", whiteSpace:"pre-wrap", overflowWrap:"anywhere" }}>{JSON.stringify(log.new_data || {}, null, 2)}</pre></div></details>}
+                    {log.new_data?.description ? <p className="text-sm text-emerald-700 font-bold bg-emerald-50 rounded-lg px-3 py-2">✅ {log.new_data.description}</p> : <p className="text-sm text-slate-600"><span className="font-bold">{auditTableLabel(log.table_name)}</span>{auditRecordName(log) && <span> — {auditRecordName(log)}</span>}</p>}
+                    {renderAuditChanges(log)}
                   </div>
                 ))}
               </div>
